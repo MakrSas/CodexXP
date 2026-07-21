@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-xp-target:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download llvm-mingw
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-msvcrt-x86_64.zip'
+          New-Item -ItemType Directory -Force -Path tools/.cache | Out-Null
+          New-Item -ItemType Directory -Force -Path tools/toolchains | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile tools/.cache/llvm-mingw.zip
+          Expand-Archive -LiteralPath tools/.cache/llvm-mingw.zip -DestinationPath tools/toolchains -Force
+      - name: Build
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File tools/build.ps1
+      - name: Smoke
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File tools/smoke.ps1
+      - name: Import audit
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File tools/check-pe-imports.ps1
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexXP-x86
+          path: build/bin/*

@@ -1,0 +1,8 @@
+build/
+tools/.cache/
+tools/toolchains/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.log
