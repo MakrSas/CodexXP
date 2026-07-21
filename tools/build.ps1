@@ -59,22 +59,50 @@ foreach ($StaleExe in @('CodexXP-Updater.exe', 'CodexXP-Setup-x86.exe')) {
     }
 }
 
+$MbedtlsInclude = Join-Path $Root 'third_party\mbedtls\include'
+$MbedtlsLibrary = Join-Path $Root 'third_party\mbedtls\library'
+$MbedtlsSources = Get-ChildItem -LiteralPath $MbedtlsLibrary -Filter '*.c' | ForEach-Object { $_.FullName }
+
+$CoreSources = @(
+    'main.c',
+    'jsonutil.c',
+    'winutil.c',
+    'https.c',
+    'auth.c',
+    'configfile.c',
+    'turn.c'
+) | ForEach-Object { Join-Path $Root "core\codex-core-xp\src\$_" }
+
 Invoke-Native $Clang @CommonFlags @LdFlags `
-    (Join-Path $Root 'core\codex-core-xp\src\main.c') `
+    "-I$MbedtlsInclude" `
+    @CoreSources `
+    @MbedtlsSources `
     '-o' $CoreExe `
-    '-lkernel32' '-ladvapi32'
+    '-lws2_32' '-lcrypt32' '-ladvapi32' '-lkernel32'
+
+Copy-Item -LiteralPath (Join-Path $Root 'tools\mbedtls-poc\cacert.pem') -Destination $Out -Force
 
 $Rc = Join-Path $Root 'gui\resources\codexxp.rc'
 $Res = Join-Path $Obj 'codexxp.res'
 Invoke-Native $Windres $Rc $Res
 
+$GuiSources = @(
+    'main.c',
+    'shell.c',
+    'icons.c',
+    'splitter.c',
+    'transcript.c',
+    'corebridge.c',
+    'project_tree.c'
+) | ForEach-Object { Join-Path $Root "gui\win32\src\$_" }
+
 Invoke-Native $Clang @CommonFlags @LdFlags `
     '-mwindows' `
     '-municode' `
-    (Join-Path $Root 'gui\win32\src\main.c') `
+    @GuiSources `
     $Res `
     '-o' $GuiExe `
-    '-lcomctl32' '-lshell32' '-luser32' '-lgdi32' '-lkernel32'
+    '-lcomctl32' '-lshell32' '-lole32' '-luser32' '-lgdi32' '-lkernel32'
 
 Write-Host "Built:"
 Get-ChildItem -LiteralPath $Out -Filter '*.exe' | Select-Object FullName,Length | Format-Table -AutoSize

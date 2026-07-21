@@ -68,12 +68,833 @@
 - Current local environment: Windows 10/11-era host, not Windows XP. Real XP
   compatibility must be verified inside the XP SP3 x86 installation/VM.
 
+## 2026-07-21 (later) — native shell rewrite
+
+- The GUI previously compiled real Win32 controls but deliberately painted a
+  custom flat dark theme (owner-drawn buttons, hardcoded RGB brushes,
+  custom-painted panel dividers) that read as a modern chat-app skin instead
+  of a 2001-2006-era Windows program, contradicting the spec's own design
+  rules. Replaced it with a genuine Common Controls v6 shell matching the
+  spec's section 9 layout mock.
+- Split `gui/win32/src/main.c` into `main.c` (WinMain/WndProc dispatch),
+  `shell.c/.h` (menu, rebar+toolbar, status bar, splitters, quadrant layout),
+  `icons.c/.h` (original GDI-drawn 16x16 toolbar glyphs), `transcript.c/.h`
+  (the RichEdit Markdown renderer, recolored to system colors), `corebridge.c/.h`
+  (JSON-RPC child-process bridge), and `project_tree.c/.h` (the left
+  TreeView), plus a shared `appstate.h` and `resource_ids.h`.
+- Shell now uses real toolbar/rebar, status bar, tree view, tab controls, and
+  list views, themed via system colors (`GetSysColor`) instead of fixed dark
+  RGB values, so Luna, Royale, and Classic should all render correctly, but
+  only real XP can confirm that; the dev host is Windows 10/11, so only its
+  own theme was checked locally via `PrintWindow` capture.
+- No more `BS_OWNERDRAW` buttons or custom-painted dividers; three draggable
+  splitter controls (`splitter.c`) replace the old fixed three-column paint
+  code.
+- `exec.run`/handshake/diff core calls moved off the UI thread onto a worker
+  thread (`core_request_async` in `corebridge.c`), posting
+  `WM_APP_CORE_RESULT` back to the main window; a real Stop
+  (`core_cancel_inflight`, terminates the in-flight `codex-core-xp.exe` child)
+  is now meaningful instead of freezing the GUI for the duration of a call.
+- Real, not cosmetic, side effects of the new controls: the left tree lists
+  real thread tabs under "Threads" and a real, lazily-expanded (one directory
+  level at a time via `FindFirstFileW`, not a full upfront recursive scan)
+  filesystem listing under "Projects" once a folder is opened via the new
+  Project > Open Project Folder... (`SHBrowseForFolderW`); multiple real
+  thread tabs (File > New Task) each with their own transcript/composer;
+  a bottom Output panel fed by real `exec.run`/handshake stdout instead of
+  inlining it into the chat transcript; an Inspector "Changes" tab listing
+  real `project.diffFile` output. Inspector "Agents"/"Permissions"/"Tools"
+  and the tree's "Agents"/"Skills" nodes are left honestly empty (not faked)
+  since those features don't exist yet.
+- Added a native "Run Command..." dialog (`IDD_RUN_COMMAND` in
+  `codexxp.rc`) so the toolbar/menu Run action executes a real user-typed
+  command instead of only the fixed `ver` smoke check.
+- Scoping decision: the mock's bottom "Output / Terminal / Problems / Logs"
+  four-tab strip was reduced to a single real "Output" tab for this pass
+  rather than adding three inert placeholder tabs; the tab control is still
+  a `SysTabControl32` so Problems/Logs can be added later without further
+  restructuring.
+- Found and fixed a real bug during manual verification: newly-added
+  TreeView children didn't visually appear because `TVM_EXPAND` (and the
+  +/- glyph) is gated on the parent's `cChildren` flag, which was left at 0
+  on the four root nodes at creation time even after real children were
+  inserted under them. Fixed by having every `tree_insert` call re-assert
+  `cChildren=1` and re-expand its immediate parent after inserting a child,
+  so this can't regress the same way for Threads/Agents/Skills or future
+  lazy-loaded directories.
+- Verified locally (Windows 10/11 host): `tools\build.ps1`,
+  `tools\smoke.ps1`, and `tools\check-pe-imports.ps1` all pass (still PE32
+  i386, OS/subsystem version 5.1, no denylisted post-XP imports — the new
+  toolbar/rebar/status bar/tree/tab/list-view/imagelist APIs are all
+  Windows 95/IE4-era comctl32 exports). Manually launched `CodexXP.exe` and
+  confirmed via `PrintWindow` capture that the shell renders as real native
+  controls (menu, toolbar with distinct icons, tree with working expand
+  arrows, tabs, status bar) with no dark custom theme.
+- Not yet done: real Windows XP SP3 visual verification (Luna/Royale/Classic
+  themes, 96 vs 120 DPI) — needs the user's physical/VM XP install, same
+  caveat as every earlier milestone. Packaged
+  `build\package\CodexXP-Portable-x86.zip` via `tools\package-xp.ps1` (its
+  bundled `README-XP-SMOKE.txt` now walks through the new menu/toolbar
+  actions) for that hand-off.
+- Splitter positions and panel visibility are in-memory only for this pass
+  (not yet persisted across restarts); that's section 11/13 (SQLite local
+  storage) work, still pending.
+
+## 2026-07-21 (later still) — Codex-style navigation
+
+- User pointed at real Codex (the actual product, not our XP port) as the
+  functional/IA reference and asked for the same navigation shape in native
+  XP widgets: `New Task` / `Projects` / `Pull Requests` / `Sites` /
+  `Scheduled` / `Plugins`, a `Pinned` section, and a flat `Tasks` list —
+  rather than the generic Projects/Threads/Agents/Skills tree taken from the
+  ТЗ.md mock. Built an HTML/CSS mockup in XP Luna style first (cheap to
+  iterate) to confirm direction before touching the real Win32 tree code.
+- Restructured `project_tree.c/.h`: the left `TreeView` is now (top to
+  bottom) a real "New Task" action row, the existing real `Projects`
+  filesystem subtree, five honest grayed-out placeholder rows (`Pull
+  Requests`/`Sites`/`Scheduled`/`Plugins`/`Skills` — graying done via
+  `NM_CUSTOMDRAW`, a legitimate native per-item color technique, not the
+  `BS_OWNERDRAW` hack removed earlier), a real `Pinned` section, and `Tasks`
+  (renamed from `Threads`).
+- Added real Pin/Unpin: right-click a Tasks/Pinned row (`NM_RCLICK`) shows a
+  small popup menu (`TrackPopupMenu`) toggling whether that task also has an
+  entry under `Pinned`; double-clicking either copy switches to that task's
+  tab. This is genuinely functional, not decorative — it's also literally
+  called for by ТЗ.md 8.1/8.2 ("закрепление проектов"/"закрепление" of
+  threads), which the first pass hadn't gotten to yet.
+- Added a real one-line diff summary (e.g. "Changed foo.txt (+3/-1 lines)")
+  into the active task's transcript right after Codex > Diff Active File,
+  computed from the actual diff line counts — a lightweight, honest version
+  of Codex's feed-style diff cards, without fabricating a "Published: repo"
+  indicator or similar, since there is no Git integration behind it yet.
+- Explicit scope decision, confirmed with the user: Git integration (so
+  `Pull Requests` can go from placeholder to real, plus branches/staged
+  diffs/worktrees per ТЗ.md 8.9) is wanted eventually but deliberately
+  deferred past this pass.
+- Verified locally: `tools\build.ps1`, `tools\smoke.ps1`, and
+  `tools\check-pe-imports.ps1` all still pass. Manually exercised the new
+  tree via simulated input (double-click New Task creates a task tab; the
+  placeholder rows render in `COLOR_GRAYTEXT`) using `PrintWindow` capture
+  against the specific window handle. Stopped short of finishing the
+  right-click Pin verification interactively and handed off to the user to
+  test on real Windows XP instead, since local Windows 10/11 clicking/
+  screenshot automation is fiddly (coordinate math, theme differences) and
+  XP is the environment that actually matters here.
+- Repackaged `build\package\CodexXP-Portable-x86.zip`; its
+  `README-XP-SMOKE.txt` now has a step-by-step for the new nav, Pin/Unpin,
+  and the diff-summary line.
+- User tested the nav-restructure build on real Windows XP: Luna theme
+  rendered correctly, tree/placeholders/tabs/toolbar all looked right, and
+  opening a file into the transcript worked. One real bug found on XP: the
+  Inspector tab strip (Changes/Agents/Permissions/Tools) clipped the last
+  two tabs with no way to reach them when the window wasn't wide enough,
+  because `SysTabControl32` silently hides overflow tabs unless
+  `TCS_MULTILINE` is set. Fixed by adding `TCS_MULTILINE` to all three tab
+  controls (thread tabs, inspector tabs, output tabs) so they wrap to a
+  second row instead of clipping.
+
+## 2026-07-21 (later still) — account UI shell
+
+- User asked for the real Codex app's account area (avatar/name button at
+  the bottom of the sidebar, a menu with remaining-limit/settings/sign-out)
+  and to eventually implement real sign-in and usage-limit display.
+- Real sign-in needs two things that don't exist in this project yet: a
+  Windows XP-buildable TLS stack (section 7 of ТЗ.md — XP's SChannel is
+  explicitly disallowed as the sole TLS layer) and the actual OpenAI
+  ChatGPT/device-code OAuth protocol (section 6). `codex-core-xp.exe`
+  currently has zero networking code. Given the size of that work, agreed
+  with the user to split it: build the honest UI shell now (this entry), and
+  research the TLS-library and auth-protocol specifics as a separate
+  background task before committing to an implementation approach.
+- Added `g_app.account_button` (`gui/win32/src/shell.c`/`appstate.h`): a
+  real `BS_PUSHBUTTON` pinned under the tree, labeled "Not signed in".
+  Clicking it (`cmd_show_account_menu` in `main.c`) shows a popup menu with
+  "Sign in..." / "Settings..." / a permanently-grayed "Sign out". Both
+  enabled items are real actions, not dead buttons — they open an honest
+  `MessageBox` explaining exactly what's missing (TLS stack + OAuth
+  protocol for sign-in; a config.toml editor for settings) rather than
+  faking a login or a fake signed-in state.
+- Verified locally: build/smoke/PE-import-audit all still pass; confirmed
+  via `PrintWindow` capture that the button renders correctly at the bottom
+  of the sidebar. Repackaged the portable zip with an updated smoke-test
+  checklist covering the new button.
+- User found another real XP bug from testing at a narrower window size:
+  `shell_layout` computed the center block's width by force-widening it past
+  `MIN_CENTER` when tree+inspector+center didn't fit, but positioned the
+  inspector's own splitter/tab strip from the *original*, un-shrunk
+  `split_right_w` — so on narrow windows the widened center block visually
+  overlapped the inspector's tab strip (Permissions/Tools bleeding into the
+  thread-tab row). Fixed by shrinking the inspector width first, then the
+  tree width, down to their existing `MIN_INSPECTOR_W`/`MIN_TREE_W` floors,
+  *before* computing the center rect, so every region is derived from the
+  same final numbers instead of the center being patched up independently
+  afterward. Verified by resizing to the exact width that reproduced it
+  (410x660) — the inspector tabs now wrap via `TCS_MULTILINE` instead of
+  overlapping.
+- Kicked off a background research task on real ChatGPT/OpenAI sign-in and
+  an XP-buildable TLS stack, to turn into an implementation plan once
+  results are in (see next entry once summarized).
+
+## 2026-07-21 (later still) — auth/TLS research findings
+
+Background research (read-only, no code changes) came back with concrete,
+code-cited findings from the real `openai/codex` repo (`codex-rs`, crate
+`codex-login`) and a TLS-library survey. Full detail lives in this session's
+research output; key actionable points to plan the real implementation
+around:
+
+- **Login methods**: ChatGPT browser OAuth (PKCE, local callback on
+  `127.0.0.1:1455`/`1457`, authorize at `https://auth.openai.com/oauth/authorize`,
+  token exchange at `POST {issuer}/oauth/token`), a device-code flow
+  (`POST {issuer}/api/accounts/deviceauth/usercode` then poll
+  `.../deviceauth/token`), and plain API-key mode. Fixed OAuth client id
+  `app_EMoamEEZ73f0CkXaXp7hrann`.
+- **Credential storage**: `$CODEX_HOME/auth.json` (`auth_mode`,
+  `OPENAI_API_KEY`, `tokens.{id_token,access_token,refresh_token,account_id}`,
+  `last_refresh`) — matches our existing `CODEX_HOME`-compatible-storage goal
+  from section 11 of ТЗ.md. Refresh is proactive (within 5 min of JWT `exp`)
+  or reactive (on HTTP 401), against `POST https://auth.openai.com/oauth/token`
+  with `grant_type=refresh_token`.
+- **Model calls**: ChatGPT-mode calls go to
+  `https://chatgpt.com/backend-api/codex` (not the public API) with
+  `Authorization: Bearer <access_token>` plus a `ChatGPT-Account-ID` header;
+  API-key mode calls `https://api.openai.com/v1` the normal way.
+- Real Codex's own app-server JSON-RPC already exposes login as
+  `account/login/start` / `account/login/cancel` / `account/logout` /
+  `account/read` / `account/rateLimits/read` — worth mirroring this shape in
+  our own JSON-RPC protocol between `CodexXP.exe` and `codex-core-xp.exe`
+  rather than inventing our own vocabulary, since the ТЗ explicitly prefers
+  reusing the official protocol shape where possible.
+- **TLS recommendation: mbedTLS** (Apache-2.0). It's the only library found
+  with an actual documented working build on real Windows XP via mingw,
+  needs exactly two known small patches (swap `vsnprintf_s` for plain
+  `vsnprintf`; replace the default `BCryptGenRandom`-based entropy source —
+  Vista+ only — with `CryptGenRandom`/`RtlGenRandom`, both XP-safe). OpenSSL
+  3.x officially dropped XP support; OpenSSL 1.1.1 is EOL/unpatched; wolfSSL
+  works but is GPLv2 (licensing friction) unless bought commercially; BearSSL
+  is the fallback if mbedTLS's build proves painful (smaller, zero platform
+  assumptions, but needs all OS glue written by hand). Bundle Mozilla's CA
+  set (curl.se's `cacert.pem` build) as a shipped resource, refreshed per
+  release rather than fetched live.
+- Whichever TLS library lands must be re-verified against
+  `tools\check-pe-imports.ps1`'s denylist — mbedTLS's default entropy source
+  is exactly the kind of accidental Vista+ dependency that script exists to
+  catch.
+- Not yet done: nothing has been implemented from this research — it's
+  scoping only. Next real step would be vendoring mbedTLS into
+  `third_party/`, a minimal XP-target build proof (connect over TLS 1.2 to
+  a real host and validate the cert chain), before touching the auth flow
+  itself.
+
+## 2026-07-21 (later still) — permission mode moved out of Inspector
+
+- User pointed out, from real Codex's screenshots, that "Permissions" isn't
+  a separate Inspector tab there — it's a clickable indicator in the
+  composer row itself (e.g. "Полный доступ") that opens a menu choosing how
+  ChatGPT's actions get confirmed.
+- Removed the Inspector `list_permissions` tab entirely (Inspector is now
+  just Changes/Agents/Tools). Added `g_app.permission_button`, one shared
+  control (not per-task — there's a single local command executor
+  regardless of which task tab is active) shown just above the composer in
+  every task tab, defaulting to "Ask permission".
+- This isn't cosmetic: it's wired to a real `PermissionMode` enum
+  (`PERMISSION_ASK` / `PERMISSION_AUTO_RISKY` / `PERMISSION_FULL_ACCESS` /
+  `PERMISSION_CUSTOM_CONFIG`, mirroring ТЗ.md 8.6's approval-policy concept)
+  that actually gates the one arbitrary-command-execution surface this
+  build has — Codex > Run Command. "Ask permission" shows a Yes/No confirm
+  with the literal command before every run; "Auto-confirm" only prompts if
+  the command matches a small risky-keyword heuristic (`del`, `format`,
+  `shutdown`, `reg delete`, etc.); "Full access" runs immediately (the old,
+  only, behavior); "Custom (config.toml)" has no parser to back it yet, so
+  picking it shows an honest explanation and falls back to Full access
+  rather than silently pretending to apply per-command rules.
+- Verified locally: build/smoke/PE-import-audit pass; confirmed via
+  `PrintWindow` capture that Inspector shows exactly 3 tabs and the
+  permission button renders correctly above the composer. Repackaged the
+  portable zip with a checklist entry covering all four modes.
+
+## 2026-07-21 (later still) — mbedTLS vendored and proven on the XP toolchain
+
+- Per the research findings above, vendored mbedTLS 3.6.7 (Apache-2.0) into
+  `third_party/mbedtls` (shallow-cloned at the release tag, then stripped of
+  `.git`/tests/programs/doxygen/visualc/cmake — library + include only,
+  ~11 MB) and applied the two known XP patches, each marked
+  `CODEX XP PATCH` in the source and documented in
+  `docs/xp-compatibility.md`:
+  1. `library/platform.c`: force the portable `vsnprintf()` fallback instead
+     of upstream's `vsnprintf_s()` path, which under `__MINGW32__` resolves
+     to a UCRT-only (Windows 10+) entry point not present in XP's
+     `msvcrt.dll`.
+  2. `library/entropy_poll.c`: replaced the `BCryptGenRandom()` (Vista+
+     `bcrypt.dll`, CNG) entropy source with the legacy CryptoAPI
+     (`CryptAcquireContextW`/`CryptGenRandom`/`CryptReleaseContext`, present
+     since Windows 2000).
+- No other post-XP dependency was found in the modules a TLS 1.2+ client
+  needs; everything else uses mbedTLS's default config unmodified.
+- Added `tools/build-mbedtls-poc.ps1` + `tools/mbedtls-poc/main.c`: a
+  standalone (not shipped) proof-of-concept that links the vendored library
+  against `tools/mbedtls-poc/cacert.pem` (Mozilla's CA set via curl.se) and
+  performs a real handshake. Built successfully on the first attempt with
+  the project's existing i686-w64-windows-gnu toolchain and flags.
+- **Ran it for real**: completed a TLS 1.3 handshake to `example.com:443`
+  (mbedTLS negotiated 1.3, not just the 1.2 floor), verified the real
+  certificate chain against the bundled CA bundle, and read back a real
+  `HTTP/1.1 200 OK` over the encrypted channel.
+- Its PE import table was audited via the existing
+  `tools/check-pe-imports.ps1` (it scans everything under `build\bin`, so
+  the PoC exe was picked up automatically): only `WS2_32.dll`, `ADVAPI32.dll`
+  (exactly the patched entropy source — confirms no `bcrypt.dll` leaked
+  in), `KERNEL32.dll`, and `msvcrt.dll`, OS/subsystem version 5.1, no
+  denylisted symbols.
+- Packaged `build\package\mbedtls-poc-x86.zip` via
+  `tools\package-mbedtls-poc.ps1` for the user to run this exact check on
+  real Windows XP hardware — the import audit is necessary but not
+  sufficient proof; the dev host is Windows 10/11 same as every other
+  "verified locally" caveat in this log.
+- Not yet done: this PoC is a standalone test program, not integrated into
+  `codex-core-xp.exe`. Next real steps: wire mbedTLS into the core process
+  itself, implement the actual OAuth/device-code flow against the endpoints
+  found in the auth research (section above), and the `auth.json` storage
+  format (with Windows DPAPI wrapping per ТЗ.md section 6, which this PoC
+  does not yet touch).
+
+## 2026-07-21 (final) — real device-code sign-in wired into the core
+
+- Wired mbedTLS into `codex-core-xp.exe` itself (previously only the
+  standalone PoC linked it): `tools/build.ps1` now compiles
+  `third_party/mbedtls/library/*.c` into the core exe and links
+  `ws2_32`/`crypt32`/`advapi32`, and ships `cacert.pem` next to it.
+- Split the core's inline JSON/wide-string helpers out into shared
+  `jsonutil.c/.h` and `winutil.c/.h` (used by the new modules below and by
+  `main.c`, which no longer has its own duplicate copies).
+- Added `https.c/.h`: a minimal one-request-per-connection HTTPS client
+  (real TLS handshake + certificate verification against the bundled
+  `cacert.pem`, basic chunked-transfer-encoding support) that every auth
+  call goes through.
+- Added `auth.c/.h` implementing the real device-code flow found in the
+  auth research: `auth_login_start` (POST
+  `auth.openai.com/api/accounts/deviceauth/usercode`), `auth_login_complete`
+  (polls `.../deviceauth/token` every few seconds for up to ~16 minutes,
+  then exchanges the resulting code for real tokens at
+  `auth.openai.com/oauth/token`), `auth_read`, `auth_logout`. Tokens are
+  saved to `$CODEX_HOME/auth.json` (resolved the same way real Codex does)
+  but DPAPI-encrypted at rest via `CryptProtectData`/`CryptUnprotectData`
+  per ТЗ.md section 6 — a deliberate divergence from real Codex's plaintext
+  auth.json, documented as such.
+- Added four JSON-RPC methods to the core (`account/login/start`,
+  `account/login/complete`, `account/read`, `account/logout`) — an adapted
+  shape of the real app-server's `account/*` surface, necessary because
+  this project's core process is spawned fresh per JSON-RPC call rather
+  than staying alive to push async notifications; documented as an
+  intentional simplification, not a hidden gap.
+- **Found and fixed a real bug via actual testing against the live
+  endpoint**: OpenAI's device-code response sends `"interval"` as a JSON
+  *string* (`"5"`), not a number. The existing `json_get_int` used `atoi()`
+  directly after the colon, which stops at the leading `"` and silently
+  returns 0 — a 0-second poll interval would have hammered the endpoint in
+  a tight loop. Fixed in both the core's `jsonutil.c` and the GUI's
+  `corebridge.c` (added `json_get_int_alloc` there, previously missing) to
+  skip an optional opening quote before parsing. This was only caught
+  because the login-start call was actually run against the real service
+  rather than assumed to match the research notes exactly.
+- **Verified for real**: ran `codex-core-xp.exe` directly and called
+  `account/login/start` against the live `auth.openai.com` — got back a
+  genuine `user_code`, `deviceAuthId`, and `verificationUrl` (a harmless,
+  anonymous call, safe to make without any account). Also verified
+  `account/read` (`{"authenticated":false}` with nothing signed in) and
+  `account/logout` (succeeds even with nothing to remove). Full
+  `tools\build.ps1` + `tools\smoke.ps1` + `tools\check-pe-imports.ps1` all
+  still pass; the core's import table is still exactly `WS2_32.dll`,
+  `CRYPT32.dll` (added, for `CryptProtectData`), `ADVAPI32.dll`,
+  `KERNEL32.dll`, `msvcrt.dll` — no `bcrypt.dll`, no denylisted symbols.
+- Wired the GUI side: the account button's "Sign in..." now calls
+  `account/login/start` for real, shows the real verification URL/code in
+  a dialog, then calls `account/login/complete` with a 17-minute timeout
+  (via a new `core_request_async_timeout`/`run_core_request_timeout` —
+  the old hardcoded 10-second timeout in `corebridge.c` would have killed
+  a real login attempt almost immediately). "Sign out" is now real
+  (`account/logout`). `account/read` runs once at startup so a previously
+  signed-in session is honestly restored, not silently forgotten.
+- Not yet done, deliberately out of scope for this pass: actually
+  completing a real end-to-end login requires a human to open the
+  verification URL and enter the code in a real browser — that step
+  cannot be done by an agent and needs the user's participation on real
+  XP. Token refresh (proactive/reactive, per the auth research) and
+  wiring the stored ChatGPT token into actual Codex/model API calls are
+  both still pending; this pass only covers sign-in/sign-out/status.
+- Could not regenerate `build\package\CodexXP-Portable-x86.zip` at the very
+  end of this session — its extracted `CodexXP.exe` was locked by something
+  other than a running CodexXP process (no matching process was found via
+  `Get-Process`), so `tools\package-xp.ps1`'s Remove-Item step failed
+  repeatedly. The `build\bin` binaries themselves are current and verified;
+  only the already-built zip is one step behind (missing this auth work).
+  Re-run `tools\package-xp.ps1` once whatever holds that handle releases it.
+
+## 2026-07-21 (very last) — real sign-in confirmed on XP; Model/Reasoning selector added
+
+- User completed a real end-to-end sign-in on actual Windows XP hardware:
+  the account button now shows their real email and plan ("plus"),
+  confirming the whole chain works on the real target, not just this
+  Windows 10/11 dev host — TLS handshake, HTTP request/response parsing,
+  JWT claim extraction, and DPAPI-encrypted storage all verified for real.
+- User pointed out real Codex's composer also has a model/reasoning-effort
+  indicator (not just the permission indicator already added). Added
+  `g_app.model_button` next to the permission button, showing
+  `"<model> · <effort>"`. Clicking it opens a menu: "Set model..." (a free
+  text field, deliberately not a fixed dropdown of specific model names/
+  IDs, since accuracy there can't be verified and a wrong guess would be
+  worse than an open field) and Reasoning Low/Medium/High (a safe, general,
+  well-known Responses-API concept). Generalized the existing "Run
+  Command" dialog into a reusable `shell_prompt_text` (title/label/initial
+  value all overridable) rather than adding a second near-identical dialog
+  resource.
+- Explicitly scoped as honest, not fake: this setting is real, stored, and
+  editable, but has no observable effect yet because no live model/Codex
+  API call exists in this build at all (same disclosed pattern as the
+  permission-mode button before Run Command existed to gate it).
+- Hit a persistent Windows-level file lock on `build\bin\CodexXP.exe` and
+  `codex-core-xp.exe` partway through rebuilding (both "Device or resource
+  busy" on rename/delete, lasting 6+ minutes) with no owning process found
+  via `tasklist`/`Get-Process`/`Get-MpThreatDetection`, and not reproduced
+  on `mbedtls-poc.exe` in the same folder. Did not attempt to force past it
+  (no destructive process-killing or service changes without knowing what
+  actually holds the handle). Verified the new source changes compile and
+  link correctly by building to alternate filenames instead
+  (`CodexXP-test.exe`/`codex-core-xp-test.exe`, deleted after verifying),
+  so the code itself is confirmed sound independent of this environment
+  quirk. Flagged a follow-up task to finish the real rebuild/repackage
+  once the lock clears.
+
+## 2026-07-21 (truly final) — file-lock mystery solved; rebuild complete
+
+- Root cause of the `build\bin\CodexXP.exe`/`codex-core-xp.exe` lock: the
+  user has this repo directory shared into a Windows XP VMware guest as a
+  drive letter (`Z:\Codex XP`), and had run/tested `CodexXP.exe` directly
+  off that shared path. VMware's HGFS shared-folder driver held host-side
+  handles open on the two exes that were actually executed in the guest
+  (matches the earlier observation that `mbedtls-poc.exe` — never run from
+  the XP guest, only locally — was never locked). Shutting down the VM
+  released the handles immediately.
+- Rebuilt cleanly once unlocked: `tools\build.ps1` /
+  `tools\smoke.ps1` / `tools\check-pe-imports.ps1` / `tools\package-xp.ps1`
+  all completed successfully with the Model/Reasoning selector included.
+  `build\package\CodexXP-Portable-x86.zip` is now current.
+- Lesson for future sessions: if `build\bin` exes ever get mysteriously
+  locked with no owning process visible via `tasklist`/`Get-Process`, check
+  for a VMware/VirtualBox shared-folder mount of this repo before assuming
+  it's Defender/indexing — ask the user whether a VM has this directory
+  shared and mounted, and whether they ran the exe from inside the guest.
+
+## 2026-07-21 (absolutely final) — real model catalog, not a guess
+
+- User asked why the model picker made them type a name blind instead of
+  fetching the real list. Ran another background research pass (same
+  rigor as the auth/TLS research): rather than guess from stale training
+  data, the agent found this machine already has the real Codex client
+  installed and signed in
+  (`C:\Users\ngrom\AppData\Local\OpenAI\Codex\bin\...\codex.exe`) and used
+  it as ground truth — ran its own `codex.exe debug models` /
+  `debug models --bundled` / `features list` and read its real
+  `~/.codex/models_cache.json` and `~/.codex/config.toml` directly.
+- **Key finding**: real Codex's own live per-account model-discovery path
+  (`model/list` JSON-RPC method, `remote_models` feature flag) is
+  currently *disabled* in the shipped client (`features list` shows
+  `remote_models  stage=removed  effective=false`), and
+  `debug models` vs `debug models --bundled` returned byte-identical
+  data — so even the official client is just serving a **static bundled
+  catalog** right now, not a live network call. That settles which
+  approach is honest for us: ship the same bundled catalog real Codex
+  ships, not fabricate a discovery endpoint that doesn't actually work
+  today.
+- Real catalog captured (model id / display name / supported reasoning
+  efforts / deprecation): `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`
+  (low/medium/high/xhigh, +max/ultra for the 5.6 family), `gpt-5.5`,
+  `gpt-5.4` (deprecated → `gpt-5.6-terra`), `gpt-5.4-mini` (deprecated →
+  `gpt-5.6-luna`), `gpt-5.2` (low/medium/high/xhigh). An internal
+  `codex-auto-review` entry is marked hidden in real Codex and excluded
+  from ours too. Full reasoning-effort enum in the real client is
+  Minimal/Low/Medium/High/XHigh/Max/Ultra/Custom, but only
+  Low/Medium/High/XHigh/Max/Ultra are ever actually offered by a model
+  today — `ReasoningEffort` in `gui/win32/src/appstate.h` now matches
+  that (was previously an invented Low/Medium/High-only enum).
+- Implemented for real:
+  - `MODEL_CATALOG` in `gui/win32/src/main.c`: the table above, each entry
+    with its own supported-efforts subset. The model button's menu is now
+    two real cascading submenus — "Model" (checkmark on current, "(deprecated)"
+    suffix where real Codex flags one, "Other model..." free-text
+    fallback for forward-compat since OpenAI ships new slugs often) and
+    "Reasoning Effort" (dynamically filtered to only what the *selected*
+    model actually supports — picking a model that doesn't support the
+    current effort snaps it to that model's own real default rather than
+    leaving an invalid combination selected).
+  - New core method **`config/read`** (`core/codex-core-xp/src/configfile.c`):
+    shallow-reads `$CODEX_HOME/config.toml` (same directory as `auth.json`,
+    real Codex's own config file) for top-level `model =`/
+    `model_reasoning_effort =` lines — not a full TOML parser, deliberately
+    stops at the first `[table]` section, matches the common case Codex
+    itself writes. Called once at GUI startup so Codex XP starts with
+    whatever the user's real Codex install already has configured.
+  - **Verified for real on this machine**: `config/read` returned
+    `{"model":"gpt-5.5","reasoningEffort":"high"}` — the actual live
+    values from this machine's own `~/.codex/config.toml` — and the GUI's
+    model button showed "GPT-5.5 · High" on launch, confirmed via
+    `PrintWindow` capture.
+- Full `tools\build.ps1`/`tools\smoke.ps1`/`tools\check-pe-imports.ps1`/
+  `tools\package-xp.ps1` all pass; portable zip repackaged with an updated
+  checklist entry covering the real catalog/config-read behavior.
+- Solved, in passing, the mystery file-lock from the previous entry: the
+  user has this repo shared into their Windows XP VMware guest as `Z:\Codex
+  XP` and had run `CodexXP.exe` from that shared path; VMware's HGFS driver
+  held host-side handles on the two exes actually executed in the guest.
+  Shutting down the VM released them immediately — recorded in
+  [[codexxp-project-overview]] memory for future sessions.
+
+## 2026-07-22 — real message send: codex/sendMessage wired end-to-end
+
+- User asked directly why sending a message still did nothing real, since
+  by this point TLS, sign-in, and the model catalog were all real. Ran a
+  third background research pass with the same rigor/technique (real
+  installed `codex.exe` as ground truth: regenerated its JSON-RPC schema
+  via `app-server generate-json-schema --experimental`, live-drove a real
+  `app-server --stdio` session with a small Node harness, and extracted
+  binary string literals) to find the actual wire protocol for sending a
+  turn and getting a response, rather than guess.
+- **Key finding**: real Codex's own internal app-server protocol
+  (`thread/start`/`turn/start`/`item/*` notifications) is Codex's own
+  IPC between its CLI and its own core — not something we need to
+  reimplement. What we actually need is the *outbound HTTP call that core
+  itself makes*: `POST https://chatgpt.com/backend-api/codex/responses`
+  (OpenAI's Responses API shape — `model`/`input`/`reasoning.effort`),
+  authenticated with `Authorization: Bearer <access_token>` +
+  `chatgpt-account-id`. The real client tries WebSocket first, falls back
+  to HTTPS+SSE (`text/event-stream`, event types like
+  `response.output_text.delta` → `response.completed`). We deliberately
+  skip WebSocket (unnecessary complexity in C over mbedTLS) and skip SSE
+  streaming for this first pass — `stream:false` gets one complete,
+  synchronous answer, which the research itself flagged as the sane
+  minimal path to prove real request → real response before tackling
+  streaming/tool-calling.
+- Implemented for real:
+  - `https_request_ex()` (`core/codex-core-xp/src/https.c/.h`): extended
+    the existing HTTPS client to accept caller-supplied extra header
+    lines (Authorization, chatgpt-account-id) and switched its request
+    buffer from a fixed 8 KB stack array to a heap allocation sized to fit
+    the actual headers/body, since auth headers plus a long prompt could
+    exceed the old fixed size. `https_request()` kept as a no-extra-headers
+    wrapper for the existing auth/config callers.
+  - `auth_get_credentials_for_api()` (`auth.c`): reads the stored,
+    DPAPI-decrypted `access_token`, and re-derives the ChatGPT account id
+    by decoding the *same* stored `id_token` JWT's `chatgpt_account_id`
+    claim (no new field added to `auth.json` — reused what's already
+    there). Refactored `extract_jwt_claims` into a reusable
+    single-claim `extract_jwt_claim` helper in the process.
+  - `turn.c/.h` (new core module): `turn_send_message(model, effort, text,
+    ...)` builds the Responses-API-shaped request body, POSTs it for
+    real, and returns one of: real success text, an honest
+    `not_signed_in` rejection (never attempts a call without stored
+    credentials), a network/TLS failure, or — critically — the **real
+    raw HTTP status and response body** on any non-2xx response, so a
+    request-shape mismatch is diagnosable from what the server actually
+    says instead of a silent black box. Same philosophy applies if a 2xx
+    response doesn't contain a recognized `output_text`/`text` field.
+  - New JSON-RPC method `codex/sendMessage` (core `main.c`) and rewired
+    the GUI's `send_composer()` (previously a hardcoded canned
+    acknowledgement string, unchanged since the very first prototype) to
+    call it for real: checks `g_app.signed_in` first (never sends if not
+    signed in), builds the request from the currently selected model/
+    reasoning-effort, and calls it with a 3-minute timeout (non-streaming
+    answers, especially at high reasoning effort, can genuinely take a
+    while — the old hardcoded shorter timeouts elsewhere were sized for
+    much faster calls). Also fixed the now-stale canned placeholder text,
+    which had started actively lying once TLS/sign-in landed ("will be
+    connected after the device-login and TLS layer is added").
+- Verified locally: `codex/sendMessage` on this (unsigned-in) dev host
+  correctly returns `{"status":"error","reason":"not_signed_in"}` without
+  attempting any network call. Full build/smoke/PE-import-audit pass; core
+  import table still clean (no new DLLs beyond what auth/TLS already
+  needed). Portable zip repackaged with a new checklist step.
+- **Explicitly unverified**: an actual authenticated round trip. This dev
+  host has no stored Codex XP credentials (sign-in was done on the user's
+  XP machine, DPAPI keys don't transfer across profiles), and the research
+  agent's own probe against the real endpoint 401'd for the same reason
+  (no token). The request shape is built from real, cited evidence, but
+  per docs/protocol.md's own note: any wire-format issue will show up as
+  an honest `httpStatus`/`body` in the transcript's "Codex (error)" block,
+  which the user can copy back verbatim to fix in one round-trip, rather
+  than guessing blind. Real Codex-style tool-calling (shell commands, file
+  edits proposed and executed) and SSE/streaming are both intentionally
+  out of scope for this pass — this is text-only, non-streaming, single
+  turn.
+
+## 2026-07-22 (later) — first real round trip; live streaming added
+
+- The user ran the packaged build on real XP and got two real, cited
+  server rejections in sequence, each fixed immediately from the actual
+  error text (exactly the workflow docs/protocol.md's error design was
+  built for, now proven in practice):
+  1. `{"httpStatus":400,"body":"{\"detail\":\"Input must be a list\"}"}` —
+     the Responses API's `input` field must be a list of input items
+     (`[{"role":"user","content":[{"type":"input_text","text":"..."}]}]`),
+     not a bare string. Fixed in `turn.c`.
+  2. `{"httpStatus":400,"body":"{\"detail\":\"Stream must be set to
+     true\"}"}` — the real endpoint rejects `stream:false` outright.
+     Switched to `stream:true` and parsing the response as real
+     Server-Sent-Events (see below) rather than one JSON object.
+  3. With both fixed: **the very first real end-to-end message send
+     worked** — a genuine model answer came back in the transcript,
+     proving the whole chain (DPAPI-stored OAuth token -> real HTTPS POST
+     over the XP-patched mbedTLS -> real backend -> parsed answer) for the
+     first time on real Windows XP hardware.
+- The user's own read of that first answer was sharp: the model responded
+  like plain ChatGPT (asked clarifying questions about a file to create,
+  rather than just creating it) rather than like real Codex. That's
+  correctly diagnosed, not a bug: this project's request has no system
+  prompt and no tool schemas, so the backend has no reason to behave like
+  the agentic Codex product — it's the same model family, just addressed
+  the way a plain chat client would. Real Codex's distinct behavior comes
+  from what it sends alongside the message, which this project doesn't
+  send yet (see the new tool-calling blocker below).
+- User then asked for: (1) real incremental streaming so text appears as
+  it's generated, (2) an indicator for whether the model is using tools,
+  (3) an indicator for what the model is "thinking." Implemented (1) in
+  full; explicitly did **not** fake (2) or (3), since this project sends
+  no tool definitions and requests no reasoning-summary events today —
+  showing either indicator would mean displaying something not actually
+  happening. Scoped as the next real milestone instead (see blockers).
+- **Real incremental streaming**, built end-to-end across the whole stack
+  rather than simulated client-side:
+  - `https.c`: refactored `https_request_ex`'s connect/TLS-handshake/
+    send-request code into a shared `https_conn_open_and_send` helper (so
+    the security-sensitive cert-verification/handshake code has exactly
+    one copy) and added `https_request_stream()`, which dechunks and
+    invokes a caller callback with each newly-decoded slice of the
+    response body as it arrives over the network, instead of only
+    returning after the connection closes. `https_request_ex` itself is
+    unchanged in behavior (regression-tested against the real, already-
+    working `account/login/start` call after the refactor — still gets a
+    real verification URL/code from `auth.openai.com`).
+  - `turn.c`: `turn_send_message` gained an `on_delta` callback parameter
+    and now parses the SSE response incrementally (line-buffered across
+    however many network reads a line happens to span), invoking it for
+    every real `response.output_text.delta` event as it's decoded, while
+    still building the full concatenated answer for the final result and
+    keeping the not-signed-in/network/non-2xx/unrecognized-shape error
+    paths. A real backend-reported failure mid-stream now surfaces as
+    `{"status":"error","reason":"backend_error","message":"..."}` with the
+    backend's own text, distinct from a transport-level failure.
+  - Core `main.c`: `emit_message_delta` writes a `codex/messageDelta`
+    JSON-RPC *notification* (no `id`) to stdout the instant a delta is
+    parsed, interleaved with the eventual real response line for the same
+    request (see docs/protocol.md).
+  - GUI `corebridge.c`: `core_capture_thread` now buffers the child's
+    stdout into lines (previously just accumulated raw bytes with no line
+    awareness) and recognizes `codex/messageDelta` lines, posting each
+    immediately via a new `core_request_async_stream` instead of folding
+    it into the final response buffer. Zero behavior change for every
+    other existing caller, which never opts into this.
+  - `transcript.c`: added `transcript_begin_stream`/
+    `transcript_append_stream_delta`/`transcript_end_stream`. Deliberate
+    simplification: streamed text renders as plain text, not through the
+    Markdown renderer, because which formatting rule applies to a line
+    (heading/list/code-fence/etc.) isn't knowable until the line is
+    complete, and retroactively reformatting already-inserted text
+    mid-stream wasn't worth the complexity for a readability polish. Final
+    non-streaming render paths are unaffected and still fully Markdown.
+  - `main.c` GUI: `send_composer` begins the stream (writes the "Codex"
+    header, remembers which thread tab -- not necessarily the currently
+    active one, in case the user switches tabs mid-answer) before issuing
+    the request; `handle_core_result` no longer clears busy state on a
+    delta notification (only on the real final result, otherwise Send/Run/
+    etc. would re-enable mid-answer); if nothing actually streamed live
+    (an unrecognized SSE shape), it falls back to rendering the flat
+    `"text"` field so a real answer is never silently dropped.
+- Verified locally: full build, PE-import audit (still clean, no new
+  post-XP APIs), `codex/sendMessage` still correctly rejects with
+  `not_signed_in` with no network call attempted, and `account/login/start`
+  still gets a real response after the https.c refactor. The actual live
+  SSE parsing/streaming display itself is **not yet confirmed on real
+  hardware** with this exact build — that's the immediate next thing to
+  test.
+
+## 2026-07-22 (later still) — live streaming confirmed on XP; Markdown regression fixed; shutdown hardened
+
+- User confirmed live streaming works on real XP: a multi-turn conversation
+  (several back-and-forth exchanges) round-tripped correctly, each answer
+  arriving as real text. Their read of the model's plain-ChatGPT-style
+  answers (asking clarifying questions instead of just acting) was already
+  correctly diagnosed in the entry above and is unchanged: no system
+  prompt, no tool schemas sent yet.
+- Two real problems surfaced from that test, both fixed:
+  1. **Markdown regression**: `transcript_end_stream` only added closing
+     spacing and never re-rendered the accumulated text, so `**bold**`,
+     ```` ``` ```` fences, etc. showed up as literal characters in every
+     successfully-streamed answer (visible in the user's screenshots --
+     literal `**Какой файл нужен?**` and fenced ` ```bash ` markers). Fixed
+     by giving `TranscriptStreamState` a `body_start_pos` (the character
+     offset right after the "Codex" header) and having
+     `transcript_end_stream` delete the plain-streamed range and re-render
+     it through `transcript_append_markdown` once the full answer is known
+     (`gui/win32/src/transcript.c`/`.h`). Live streaming still shows plain
+     text while the answer is arriving -- only the *finished* message gets
+     the one-time swap to full formatting, so streaming speed is
+     unaffected and the final look now matches the pre-streaming renderer
+     exactly. `gui/win32/src/main.c`'s `CORE_RESULT_SEND_MESSAGE` success
+     path simplified to match: always parse the final `"text"` field and
+     hand it to `transcript_end_stream`, rather than conditionally
+     rendering only when nothing had streamed.
+  2. **CodexXP.exe crashed with a Windows fault-reporter dialog after
+     closing the window**, following a real multi-message test session.
+     Root cause not conclusively isolated (no debugger/crash log available
+     from a plain XP box), but two real bugs found by code audit that
+     plausibly explain it and are fixed regardless:
+     - `core/codex-core-xp/src/turn.c`'s `turn_stream_append_answer` could
+       write through a NULL pointer if the initial 4096-byte answer buffer
+       allocation ever failed (the append-needed-more-room check compared
+       against `answer_cap`, which stayed set even when `answer` itself was
+       NULL, skipping the realloc branch that would have fixed it up).
+     - No shutdown ordering existed between the main window's `WM_DESTROY`
+       teardown (freeing fonts, unloading Riched20.dll) and a background
+       worker thread that could still be mid-request -- especially likely
+       now that `codex/sendMessage` can run for minutes and posts many
+       messages instead of one. Added a `g_app_shutting_down` flag (set at
+       the top of `WM_DESTROY`, checked at the top of `handle_core_result`)
+       so any message that arrives after teardown begins is dropped
+       (freeing its buffer) instead of touching UI state, and `WM_DESTROY`
+       now calls `core_cancel_inflight()` to terminate any in-flight child
+       process immediately so its worker/reader threads unblock and exit
+       promptly.
+- "Он не может создавать файлы" (the model can't create files) is expected,
+  not a bug -- same real tool-calling gap already tracked below.
+- Verified locally: full rebuild, PE-import audit clean, `codex/sendMessage`
+  still correctly rejects `not_signed_in` locally. The crash fix itself
+  could not be locally reproduced or confirmed fixed (no repro available
+  off real XP) -- needs the user's next test to confirm.
+
+## 2026-07-22 (later still) — Markdown swap fix: RichEdit length accuracy
+
+- The Markdown-swap fix above did not actually work when tested on real
+  XP: a longer, multi-section answer (headings, bold, a fenced code
+  example, a list, a quote) came back with every Markdown marker showing
+  up literally (`**bold**`, `` ```md ``, `#` headings, `- ` bullets all
+  unrendered) instead of being formatted, meaning `transcript_end_stream`'s
+  delete-and-reformat step wasn't taking effect on real hardware.
+- Root cause: `GetWindowTextLengthW` (`WM_GETTEXTLENGTH`) is documented by
+  Microsoft to sometimes return a worst-case *overestimate* rather than the
+  real character count on RichEdit controls, particularly once there's
+  substantial content. `rich_append_segment`'s existing before/after use of
+  it (to bound freshly-inserted text for formatting) is self-consistent in
+  practice since both calls happen back-to-back with nothing else
+  happening in between. `transcript_begin_stream`/`transcript_end_stream`,
+  however, capture a position at the *start* of a stream and compare it to
+  another captured much *later*, after many intervening inserts -- exactly
+  the case where two independently-estimated lengths can drift apart,
+  making the computed delete-range wrong (this is a plausible explanation
+  for the whole answer showing up unformatted: the deletion selected the
+  wrong range, likely doing nothing useful, and the plain-streamed text
+  never actually got replaced with the properly Markdown-rendered pass).
+- Fixed by switching every position query in `transcript.c` from
+  `GetWindowTextLengthW` to a new `richedit_text_length()` helper built on
+  `EM_GETTEXTLENGTHEX`/`GTL_NUMCHARS`, which RichEdit 2.0+ (Riched20.dll,
+  used here) guarantees returns the real, exact character count rather
+  than an estimate. Applied uniformly (including `rich_append_segment`,
+  even though its usage was probably already safe in practice) rather than
+  only in the new streaming code, since there's no reason to leave a
+  known-unreliable API in place anywhere once the accurate one is
+  available.
+- Verified locally: rebuild + PE-import audit clean. Not yet confirmed
+  fixed on real XP -- the exact failure mode (an estimation quirk on a
+  real, older RichEdit implementation) can't be reproduced on this dev
+  host's newer Windows RichEdit, so this genuinely needs the user's next
+  test to confirm rather than being provable here.
+
+## 2026-07-22 (very latest) — the EM_GETTEXTLENGTHEX fix crashed the app; reverted for a Win32-API-free fix
+
+- The `EM_GETTEXTLENGTHEX` fix above immediately crashed `CodexXP.exe` on
+  real XP with a real Windows fault-reporter dialog. The user captured the
+  actual exception details this time (Error Report Contents): exception
+  code `0xc0000005` (access violation) at address `0x74e50ea4` -- well
+  outside `CodexXP.exe`'s own image (base `0x00400000`), i.e. the fault
+  happened inside a system DLL, almost certainly `RICHED20.DLL` given nothing
+  else in this app was touched. `EM_GETTEXTLENGTHEX` is a less commonly
+  exercised RichEdit message than the basic `EM_SETSEL`/`EM_REPLACESEL`
+  pair this codebase has relied on all session without incident; XP's
+  RichEdit 2.0 (`Riched20.dll`) implementation is old enough that this
+  specific message plausibly isn't safely supported the way modern
+  RichEdit/API headers assume.
+- Reverted it entirely rather than trying to work around it, and fixed the
+  original position-drift concern with a design that avoids the risky API
+  altogether: `TranscriptStreamState` now tracks `streamed_char_count`, a
+  plain-C running total (`wcslen` of each delta) incremented in
+  `transcript_append_stream_delta` -- no Win32 call involved. At
+  `transcript_end_stream`, the delete-range start is computed as `(a
+  single fresh GetWindowTextLengthW call) - streamed_char_count`, which
+  only ever needs ONE length query (immediately before use, the safest
+  possible usage pattern) instead of comparing two queries taken far apart
+  in time. `rich_append_segment` reverted back to plain
+  `GetWindowTextLengthW` (its original, proven-safe before/after usage).
+- This is now the third attempt at this specific fix; given the pattern of
+  each attempt needing a real-XP test to falsify, the underlying lesson is
+  to prefer plain-C bookkeeping over any RichEdit position-query API
+  whenever code needs to reconcile positions across time, not just for
+  this one bug.
+- Verified locally: rebuild + PE-import audit clean. Real confirmation
+  still requires the user's next test.
+
+## 2026-07-22 (newest) — wcslen-based tracking was also wrong; use a real text fetch instead
+
+- The `streamed_char_count` (wcslen-based) fix above was tested on real XP
+  and, while formatting partially worked this time (bold/bullets/links did
+  render), the transcript showed genuinely corrupted/spliced text -- e.g.
+  `**MarkdoПривет! ▫` mixing two unrelated pieces of the answer together.
+  This points to `wcslen()` on delta text disagreeing with RichEdit's own
+  internal character-position accounting (plausibly around how CRLF pairs
+  or paragraph breaks are counted), so the computed delete-range in
+  `transcript_end_stream` selected the wrong span and clobbered adjacent
+  text instead of cleanly replacing the streamed body.
+- (Separately, the crash report from the same message had a build
+  timestamp of 07/21/2026 20:08:26 -- older than several fixes already
+  applied by then -- so it doesn't actually confirm or deny whether the
+  earlier `EM_GETTEXTLENGTHEX` crash fix works; likely a stale copy on the
+  XP side. Worth remembering: after fetching a new zip, make sure the
+  extracted copy on the XP guest is actually replaced, not re-run from an
+  old extraction, especially given the established VMware-shared-folder
+  quirks with this repo.)
+- Fixed by removing all independent character-counting (both the
+  WM_GETTEXTLENGTH-estimate version and the wcslen version) in favor of
+  asking RichEdit for its own real text and trusting that number
+  completely: a new `richedit_exact_length()` helper in `transcript.c`
+  calls plain `GetWindowTextW` (not `EM_GETTEXTLENGTHEX`, which already
+  crashed once, and not `GetWindowTextLengthW` alone, which is only an
+  estimate) into a buffer sized from the `GetWindowTextLengthW` upper
+  bound, and returns the actual number of characters `GetWindowTextW`
+  copied -- a real count, not an estimate, using only the most basic,
+  universally-supported text APIs. `transcript_begin_stream` captures
+  `body_start_pos` this way; `transcript_end_stream` computes the delete
+  range's end the same way, so both numbers come from the exact same
+  authoritative source rather than two independent guesses that could
+  disagree.
+- Verified locally: rebuild + PE-import audit clean. This is the fourth
+  attempt at this specific bug; genuinely needs the user's next test to
+  confirm, this time ideally with a freshly re-extracted copy to rule out
+  stale-build confusion.
+
 ## Current Blockers
 
-- Git is not installed in `PATH`; this does not block local source/build work,
-  but it blocks normal repository history operations.
 - Rust is not installed yet. The immediate executable proof uses C/Win32 while
   the Rust `openai/codex` compatibility audit continues.
-- Modern TLS and ChatGPT device-code auth are not implemented in the first core
-  binary yet. They require an XP-buildable TLS stack and official auth flow
-  mapping.
+- Token refresh is not implemented — an expired access token will surface
+  as a real HTTP 401 in `codex/sendMessage`'s error output rather than
+  being silently retried.
+- Real tool-calling is not implemented: no tool schemas are sent, so the
+  backend has no tools to call and there is nothing honest to show as a
+  "using tools" indicator. This is the natural next milestone and the
+  reason current answers read like plain ChatGPT rather than agentic
+  Codex (see the 2026-07-22 (later) entry above) -- it needs its own
+  protocol research pass (real tool schema shapes, local execution wired
+  through the existing exec.run/permission-mode infrastructure, a
+  multi-turn loop) before implementation, not a guess.
+- No reasoning-summary ("thinking") events are requested or parsed either,
+  for the same reason -- nothing to honestly show yet.
+- The live SSE streaming display (this entry's main addition) has been
+  built and locally smoke-tested but not yet confirmed showing real
+  incremental text on actual XP hardware.

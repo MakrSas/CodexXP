@@ -1,416 +1,113 @@
-#define WIN32_LEAN_AND_MEAN
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0501
-#endif
-#ifndef WINVER
-#define WINVER 0x0501
-#endif
-
-#include <windows.h>
-#include <commctrl.h>
+#include "appstate.h"
+#include "resource_ids.h"
+#include "shell.h"
+#include "transcript.h"
+#include "corebridge.h"
+#include "project_tree.h"
+#include "icons.h"
 #include <commdlg.h>
-#include <richedit.h>
+#include <shlobj.h>
 #include <stdio.h>
-#include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
-#define IDC_TRANSCRIPT 1001
-#define IDC_COMPOSER 1002
-#define IDC_NEW_TASK 1003
-#define IDC_OPEN_FILE 1004
-#define IDC_SEND 1005
-#define IDC_HANDSHAKE 1006
-#define IDC_RUN_VER 1007
-#define IDC_PROJECT_NAME 1008
-#define IDC_RUNTIME 1009
+AppState g_app;
+static volatile BOOL g_app_shutting_down = FALSE;
 
-#define IDM_FILE_EXIT 40001
-#define IDM_CODEX_HANDSHAKE 40002
-#define IDM_CODEX_RUN_VER 40003
-#define IDM_PROJECT_OPEN_FILE 40004
-#define IDM_CODEX_MARKDOWN_DEMO 40005
-#define IDM_FILE_NEW_TASK 40006
-
-#define RGB_SIDEBAR RGB(30, 32, 37)
-#define RGB_CANVAS RGB(21, 23, 27)
-#define RGB_SURFACE RGB(35, 38, 44)
-#define RGB_SURFACE_HOVER RGB(45, 49, 57)
-#define RGB_BORDER RGB(61, 65, 73)
-#define RGB_TEXT RGB(235, 237, 241)
-#define RGB_MUTED RGB(158, 164, 176)
-#define RGB_ACCENT RGB(46, 179, 124)
-#define RGB_LINK RGB(114, 172, 255)
-#define RGB_CODE RGB(202, 211, 224)
-
-typedef struct CoreCapture {
-    HANDLE pipe;
-    char *buffer;
-    DWORD length;
-} CoreCapture;
-
-static HINSTANCE g_instance;
-static HWND g_transcript;
-static HWND g_composer;
-static HWND g_project_name;
-static HWND g_runtime;
-static HFONT g_font_ui;
-static HFONT g_font_ui_bold;
-static HFONT g_font_title;
-static HFONT g_font_code;
-static HBRUSH g_brush_sidebar;
-static HBRUSH g_brush_canvas;
-static HBRUSH g_brush_surface;
-static HMODULE g_richedit;
-
-static wchar_t *utf8_to_wide_alloc(const char *s);
-static void append_markdown(const wchar_t *markdown);
-
-static void set_font(HWND hwnd, HFONT font) {
-    SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+int app_scale(int px) {
+    return (int)(px * g_app.dpi_scale + 0.5);
 }
 
-static HWND create_label(HWND parent, int id, const wchar_t *text) {
-    HWND label = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE,
-        0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_instance, NULL);
-    set_font(label, g_font_ui);
-    return label;
+static wchar_t g_pending_open_path[MAX_PATH];
+
+static void switch_to_thread(int index) {
+    if (index < 0 || index >= g_app.thread_count) return;
+    if (g_app.active_thread >= 0 && g_app.active_thread < g_app.thread_count) {
+        ThreadTab *old = &g_app.threads[g_app.active_thread];
+        ShowWindow(old->transcript, SW_HIDE);
+        ShowWindow(old->composer, SW_HIDE);
+        ShowWindow(old->send_button, SW_HIDE);
+    }
+    g_app.active_thread = index;
+    ThreadTab *cur = &g_app.threads[index];
+    ShowWindow(cur->transcript, SW_SHOW);
+    ShowWindow(cur->composer, SW_SHOW);
+    ShowWindow(cur->send_button, SW_SHOW);
+    SendMessageW(g_app.tab_threads, TCM_SETCURSEL, (WPARAM)index, 0);
+    shell_layout();
 }
 
-static HWND create_button(HWND parent, int id, const wchar_t *text) {
-    HWND button = CreateWindowExW(0, L"BUTTON", text,
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-        0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_instance, NULL);
-    set_font(button, g_font_ui_bold);
-    return button;
+static int create_thread_tab(const wchar_t *title) {
+    if (g_app.thread_count >= MAX_THREADS) return -1;
+    int index = g_app.thread_count++;
+    ThreadTab *t = &g_app.threads[index];
+    ZeroMemory(t, sizeof(ThreadTab));
+    wcsncpy(t->title, title, 63);
+    t->transcript = transcript_create(g_app.main, 0);
+    t->composer = composer_create(g_app.main);
+    t->send_button = CreateWindowExW(0, L"BUTTON", L"Send",
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+        0, 0, 0, 0, g_app.main, (HMENU)(INT_PTR)IDC_SEND_BUTTON, g_app.instance, NULL);
+    SendMessageW(t->send_button, WM_SETFONT, (WPARAM)g_app.font_ui, TRUE);
+    t->used = TRUE;
+
+    TCITEMW item;
+    ZeroMemory(&item, sizeof(item));
+    item.mask = TCIF_TEXT;
+    item.pszText = (LPWSTR)title;
+    TabCtrl_InsertItem(g_app.tab_threads, index, &item);
+    t->tree_item = project_tree_add_thread(title, index);
+    return index;
 }
 
-static void set_rich_background(HWND hwnd, COLORREF color) {
-    SendMessageW(hwnd, EM_SETBKGNDCOLOR, FALSE, (LPARAM)color);
+static void cmd_new_task(void) {
+    wchar_t title[32];
+    _snwprintf(title, 32, L"Task %d", g_app.thread_count + 1);
+    int idx = create_thread_tab(title);
+    if (idx < 0) return;
+    switch_to_thread(idx);
+    transcript_append_message(g_app.threads[idx].transcript, L"Codex",
+        L"# New task\n\nStart with a question, a file, or a local core action.", FALSE);
+    SetFocus(g_app.threads[idx].composer);
 }
 
-static void rich_set_format(HWND hwnd, LONG start, LONG end, COLORREF color,
-                            BOOL bold, BOOL code, int points) {
-    CHARFORMATW cf;
-    ZeroMemory(&cf, sizeof(cf));
-    cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_COLOR | CFM_BOLD | CFM_FACE | CFM_SIZE;
-    cf.crTextColor = color;
-    cf.dwEffects = bold ? CFE_BOLD : 0;
-    cf.yHeight = points * 20;
-    lstrcpynW(cf.szFaceName, code ? L"Courier New" : L"Tahoma", LF_FACESIZE);
-    SendMessageW(hwnd, EM_SETSEL, start, end);
-    SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+static void on_tree_select_thread(int index) {
+    switch_to_thread(index);
 }
 
-static void rich_append_segment(const wchar_t *text, COLORREF color,
-                                BOOL bold, BOOL code, int points) {
-    LONG start = GetWindowTextLengthW(g_transcript);
-    SendMessageW(g_transcript, EM_SETSEL, start, start);
-    SendMessageW(g_transcript, EM_REPLACESEL, FALSE, (LPARAM)text);
-    LONG end = GetWindowTextLengthW(g_transcript);
-    rich_set_format(g_transcript, start, end, color, bold, code, points);
-}
-
-static void rich_append_inline(const wchar_t *text, COLORREF color, BOOL bold, int points) {
-    const wchar_t *cursor = text;
-    const wchar_t *segment = cursor;
-    BOOL in_bold = bold;
-    BOOL in_code = FALSE;
-    while (*cursor) {
-        BOOL marker_bold = cursor[0] == L'*' && cursor[1] == L'*';
-        BOOL marker_code = cursor[0] == L'`';
-        if (!marker_bold && !marker_code) {
-            cursor++;
-            continue;
-        }
-        if (cursor > segment) {
-            size_t n = (size_t)(cursor - segment);
-            wchar_t *part = (wchar_t *)LocalAlloc(LMEM_FIXED, (n + 1) * sizeof(wchar_t));
-            if (part) {
-                CopyMemory(part, segment, n * sizeof(wchar_t));
-                part[n] = 0;
-                rich_append_segment(part, in_code ? RGB_CODE : color, in_bold, in_code, points);
-                LocalFree(part);
-            }
-        }
-        if (marker_bold) {
-            in_bold = !in_bold;
-            cursor += 2;
+static void on_thread_context_menu(int thread_index, int screen_x, int screen_y) {
+    if (thread_index < 0 || thread_index >= g_app.thread_count) return;
+    ThreadTab *t = &g_app.threads[thread_index];
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDM_THREAD_TOGGLE_PIN, t->pinned ? L"Unpin" : L"Pin");
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                              screen_x, screen_y, 0, g_app.main, NULL);
+    DestroyMenu(menu);
+    if (cmd == IDM_THREAD_TOGGLE_PIN) {
+        if (t->pinned) {
+            project_tree_remove_pinned_thread(t->pinned_tree_item);
+            t->pinned_tree_item = NULL;
+            t->pinned = FALSE;
         } else {
-            in_code = !in_code;
-            cursor++;
+            t->pinned_tree_item = project_tree_add_pinned_thread(t->title, thread_index);
+            t->pinned = TRUE;
         }
-        segment = cursor;
-    }
-    if (cursor > segment) {
-        rich_append_segment(segment, in_code ? RGB_CODE : color, in_bold, in_code, points);
     }
 }
 
-static void append_markdown_line(const wchar_t *line, BOOL *in_code_block) {
-    if (wcsncmp(line, L"```", 3) == 0) {
-        *in_code_block = !*in_code_block;
-        rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 10);
-        return;
-    }
-    if (*in_code_block) {
-        rich_append_segment(line, RGB_CODE, FALSE, TRUE, 10);
-        rich_append_segment(L"\r\n", RGB_CODE, FALSE, TRUE, 10);
-        return;
-    }
-    if (line[0] == L'#') {
-        int level = 0;
-        while (line[level] == L'#') level++;
-        const wchar_t *body = line + level;
-        while (*body == L' ') body++;
-        rich_append_inline(body, RGB_TEXT, TRUE, level == 1 ? 16 : 13);
-        rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 10);
-        return;
-    }
-    if ((line[0] == L'-' || line[0] == L'*') && line[1] == L' ') {
-        rich_append_segment(L"\x2022 ", RGB_ACCENT, TRUE, FALSE, 10);
-        rich_append_inline(line + 2, RGB_TEXT, FALSE, 10);
-        rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 10);
-        return;
-    }
-    if (line[0] == L'>' && line[1] == L' ') {
-        rich_append_segment(L"| ", RGB_LINK, TRUE, FALSE, 10);
-        rich_append_inline(line + 2, RGB_MUTED, FALSE, 10);
-        rich_append_segment(L"\r\n", RGB_MUTED, FALSE, FALSE, 10);
-        return;
-    }
-    rich_append_inline(line, RGB_TEXT, FALSE, 10);
-    rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 10);
-}
-
-static void append_markdown(const wchar_t *markdown) {
-    const wchar_t *p = markdown;
-    BOOL in_code_block = FALSE;
-    while (*p) {
-        const wchar_t *end = p;
-        while (*end && *end != L'\n' && *end != L'\r') end++;
-        size_t n = (size_t)(end - p);
-        wchar_t *line = (wchar_t *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, (n + 1) * sizeof(wchar_t));
-        if (line) {
-            CopyMemory(line, p, n * sizeof(wchar_t));
-            append_markdown_line(line, &in_code_block);
-            LocalFree(line);
-        }
-        while (*end == L'\n' || *end == L'\r') end++;
-        p = end;
-    }
-    SendMessageW(g_transcript, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-    SendMessageW(g_transcript, EM_SCROLLCARET, 0, 0);
-}
-
-static void append_message(const wchar_t *author, const wchar_t *body, BOOL user) {
-    rich_append_segment(author, user ? RGB_ACCENT : RGB_LINK, TRUE, FALSE, 10);
-    rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 10);
-    append_markdown(body);
-    rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 9);
-}
-
-static wchar_t *exe_dir(void) {
-    wchar_t path[MAX_PATH];
-    if (!GetModuleFileNameW(NULL, path, MAX_PATH)) return NULL;
-    wchar_t *slash = wcsrchr(path, L'\\');
-    if (slash) *slash = 0;
-    size_t bytes = (wcslen(path) + 1) * sizeof(wchar_t);
-    wchar_t *out = (wchar_t *)LocalAlloc(LMEM_FIXED, bytes);
-    if (out) CopyMemory(out, path, bytes);
+static char *make_request_copy(const char *json) {
+    size_t n = strlen(json);
+    char *out = (char *)LocalAlloc(LMEM_FIXED, n + 1);
+    if (out) CopyMemory(out, json, n + 1);
     return out;
 }
 
-static DWORD WINAPI core_capture_thread(LPVOID parameter) {
-    CoreCapture *capture = (CoreCapture *)parameter;
-    DWORD cap = 8192;
-    capture->buffer = (char *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, cap);
-    capture->length = 0;
-    if (!capture->buffer) return 1;
-    for (;;) {
-        char chunk[2048];
-        DWORD read = 0;
-        if (!ReadFile(capture->pipe, chunk, sizeof(chunk), &read, NULL) || read == 0) break;
-        if (capture->length + read + 1 > cap) {
-            DWORD next_cap = (capture->length + read + 1) * 2;
-            if (next_cap > 1024 * 1024) break;
-            char *next = (char *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, next_cap);
-            if (!next) break;
-            CopyMemory(next, capture->buffer, capture->length);
-            LocalFree(capture->buffer);
-            capture->buffer = next;
-            cap = next_cap;
-        }
-        CopyMemory(capture->buffer + capture->length, chunk, read);
-        capture->length += read;
-        capture->buffer[capture->length] = 0;
-    }
-    return 0;
-}
-
-static char *run_core_request(const char *request) {
-    wchar_t *dir = exe_dir();
-    if (!dir) return NULL;
-    wchar_t core_path[MAX_PATH];
-    _snwprintf(core_path, MAX_PATH, L"%s\\codex-core-xp.exe", dir);
-
-    SECURITY_ATTRIBUTES sa;
-    ZeroMemory(&sa, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE child_stdin_read = NULL, child_stdin_write = NULL;
-    HANDLE child_stdout_read = NULL, child_stdout_write = NULL;
-    if (!CreatePipe(&child_stdin_read, &child_stdin_write, &sa, 0) ||
-        !CreatePipe(&child_stdout_read, &child_stdout_write, &sa, 0)) {
-        LocalFree(dir);
-        return NULL;
-    }
-    SetHandleInformation(child_stdin_write, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(child_stdout_read, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    ZeroMemory(&pi, sizeof(pi));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = child_stdin_read;
-    si.hStdOutput = child_stdout_write;
-    si.hStdError = child_stdout_write;
-    BOOL started = CreateProcessW(core_path, NULL, NULL, NULL, TRUE, CREATE_NO_WINDOW,
-                                 NULL, dir, &si, &pi);
-    LocalFree(dir);
-    CloseHandle(child_stdin_read);
-    CloseHandle(child_stdout_write);
-    if (!started) {
-        CloseHandle(child_stdin_write);
-        CloseHandle(child_stdout_read);
-        return NULL;
-    }
-    CoreCapture capture;
-    ZeroMemory(&capture, sizeof(capture));
-    capture.pipe = child_stdout_read;
-    HANDLE reader = CreateThread(NULL, 0, core_capture_thread, &capture, 0, NULL);
-    DWORD written = 0;
-    WriteFile(child_stdin_write, request, (DWORD)lstrlenA(request), &written, NULL);
-    WriteFile(child_stdin_write, "\n", 1, &written, NULL);
-    CloseHandle(child_stdin_write);
-    if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 124);
-        WaitForSingleObject(pi.hProcess, 2000);
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    if (reader) {
-        WaitForSingleObject(reader, 10000);
-        CloseHandle(reader);
-    }
-    CloseHandle(child_stdout_read);
-    return capture.buffer;
-}
-
-static wchar_t *utf8_to_wide_alloc(const char *s) {
-    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (need <= 0) return NULL;
-    wchar_t *wide = (wchar_t *)LocalAlloc(LMEM_FIXED, (UINT)need * sizeof(wchar_t));
-    if (!wide) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, wide, need);
-    return wide;
-}
-
-static char *wide_to_utf8_alloc(const wchar_t *wide) {
-    int need = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
-    if (need <= 0) return NULL;
-    char *text = (char *)LocalAlloc(LMEM_FIXED, (UINT)need);
-    if (!text) return NULL;
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, need, NULL, NULL);
-    return text;
-}
-
-static void json_escape_append(char *dst, size_t cap, size_t *pos, const char *src) {
-    while (*src && *pos + 7 < cap) {
-        unsigned char c = (unsigned char)*src++;
-        if (c == '\\' || c == '"') {
-            dst[(*pos)++] = '\\'; dst[(*pos)++] = (char)c;
-        } else if (c == '\n') {
-            dst[(*pos)++] = '\\'; dst[(*pos)++] = 'n';
-        } else if (c == '\r') {
-            dst[(*pos)++] = '\\'; dst[(*pos)++] = 'r';
-        } else if (c == '\t') {
-            dst[(*pos)++] = '\\'; dst[(*pos)++] = 't';
-        } else {
-            dst[(*pos)++] = (char)c;
-        }
-    }
-    dst[*pos] = 0;
-}
-
-static char *json_get_string_alloc(const char *json, const char *key) {
-    char pattern[96];
-    _snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return NULL;
-    p = strchr(p + lstrlenA(pattern), ':');
-    if (!p) return NULL;
-    while (*++p == ' ' || *p == '\t') { }
-    if (*p != '"') return NULL;
-    p++;
-    char *result = (char *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, lstrlenA(p) + 1);
-    if (!result) return NULL;
-    char *out = result;
-    while (*p && *p != '"') {
-        if (*p == '\\') {
-            p++;
-            if (*p == 'n') *out++ = '\n';
-            else if (*p == 'r') *out++ = '\r';
-            else if (*p == 't') *out++ = '\t';
-            else if (*p == '\\' || *p == '"') *out++ = *p;
-            else *out++ = *p;
-            if (*p) p++;
-        } else {
-            *out++ = *p++;
-        }
-    }
-    *out = 0;
-    return result;
-}
-
-static void append_core_result(const wchar_t *title, const char *response) {
-    wchar_t *wide = utf8_to_wide_alloc(response ? response : "");
-    append_message(title, L"```\n", FALSE);
-    if (wide) {
-        rich_append_segment(wide, RGB_CODE, FALSE, TRUE, 9);
-        rich_append_segment(L"\r\n", RGB_CODE, FALSE, TRUE, 9);
-        LocalFree(wide);
-    } else {
-        rich_append_segment(L"No response from local core.\r\n", RGB_CODE, FALSE, TRUE, 9);
-    }
-    rich_append_segment(L"\r\n", RGB_TEXT, FALSE, FALSE, 9);
-}
-
-static void do_handshake(void) {
-    char *response = run_core_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"xp.handshake\",\"params\":{}}");
-    append_core_result(L"Local core", response);
-    if (response) LocalFree(response);
-}
-
-static void do_run_ver(void) {
-    char *response = run_core_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"exec.run\",\"params\":{\"command\":\"cmd.exe /c ver\",\"timeoutMs\":10000}}");
-    append_core_result(L"Command result", response);
-    if (response) LocalFree(response);
-}
-
-static void open_markdown_file(void) {
-    wchar_t path[MAX_PATH] = L"";
-    OPENFILENAMEW ofn;
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = GetParent(g_transcript);
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrFilter = L"Markdown and text\0*.md;*.markdown;*.txt\0Source files\0*.c;*.h;*.cpp;*.hpp;*.rs;*.toml;*.json\0All files\0*.*\0";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    if (!GetOpenFileNameW(&ofn)) return;
+static void open_file_path(const wchar_t *path) {
+    if (g_app.core_busy) return;
+    if (g_app.thread_count == 0) cmd_new_task();
+    wcsncpy(g_pending_open_path, path, MAX_PATH - 1);
+    g_pending_open_path[MAX_PATH - 1] = 0;
     char *utf8 = wide_to_utf8_alloc(path);
     if (!utf8) return;
     char escaped[MAX_PATH * 2] = {0};
@@ -418,213 +115,919 @@ static void open_markdown_file(void) {
     json_escape_append(escaped, sizeof(escaped), &pos, utf8);
     LocalFree(utf8);
     char request[MAX_PATH * 3];
-    _snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"project.readFile\",\"params\":{\"path\":\"%s\",\"maxBytes\":65536}}", escaped);
-    char *response = run_core_request(request);
-    char *text = response ? json_get_string_alloc(response, "text") : NULL;
-    const wchar_t *name = wcsrchr(path, L'\\');
-    name = name ? name + 1 : path;
-    SetWindowTextW(g_project_name, name);
-    if (text) {
-        wchar_t *wide = utf8_to_wide_alloc(text);
-        append_message(name, wide ? wide : L"Unable to decode this file as UTF-8.", FALSE);
-        if (wide) LocalFree(wide);
+    _snprintf(request, sizeof(request) - 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"project.readFile\",\"params\":{\"path\":\"%s\",\"maxBytes\":65536}}",
+        escaped);
+    shell_set_busy(TRUE, L"Reading file...");
+    core_request_async(g_app.main, CORE_RESULT_READ_FILE, make_request_copy(request));
+}
+
+static void on_tree_open_file(const wchar_t *path) {
+    open_file_path(path);
+}
+
+static void cmd_open_file_dialog(void) {
+    if (g_app.core_busy) return;
+    wchar_t path[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_app.main;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"Markdown and text\0*.md;*.markdown;*.txt\0Source files\0*.c;*.h;*.cpp;*.hpp;*.rs;*.toml;*.json\0All files\0*.*\0";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return;
+    open_file_path(path);
+}
+
+static void cmd_open_project_folder(void) {
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = g_app.main;
+    bi.lpszTitle = L"Select a project folder";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH];
+    if (SHGetPathFromIDListW(pidl, path)) {
+        project_tree_set_project_root(path);
+        wcsncpy(g_app.project_root, path, MAX_PATH - 1);
+    }
+    CoTaskMemFree(pidl);
+}
+
+static void cmd_handshake(void) {
+    if (g_app.core_busy) return;
+    shell_set_busy(TRUE, L"Connecting...");
+    core_request_async(g_app.main, CORE_RESULT_HANDSHAKE,
+        make_request_copy("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"xp.handshake\",\"params\":{}}"));
+}
+
+static BOOL command_looks_risky(const wchar_t *cmd) {
+    static const wchar_t *risky[] = {
+        L"del ", L"erase ", L"rd ", L"rmdir", L"format ", L"shutdown",
+        L"diskpart", L"reg delete", L"taskkill", L"attrib -", NULL
+    };
+    wchar_t lower[1200];
+    wcsncpy(lower, cmd, 1199);
+    lower[1199] = 0;
+    for (wchar_t *p = lower; *p; p++) *p = (wchar_t)towlower(*p);
+    for (int i = 0; risky[i]; i++) {
+        if (wcsstr(lower, risky[i])) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Real gate for the one arbitrary-command-execution surface this build has
+   (Run Command), driven by g_app.permission_mode (ТЗ.md 8.6). Custom
+   (config.toml) has no parser yet, so it behaves like Full access for now
+   -- that limitation is disclosed where the mode is selected, not hidden
+   here. */
+static BOOL confirm_command_execution(const wchar_t *cmd) {
+    wchar_t msg[1400];
+    switch (g_app.permission_mode) {
+    case PERMISSION_ASK:
+        _snwprintf(msg, 1399, L"Allow Codex to run this command?\r\n\r\n%s", cmd);
+        return MessageBoxW(g_app.main, msg, L"Confirm command", MB_YESNO | MB_ICONWARNING) == IDYES;
+    case PERMISSION_AUTO_RISKY:
+        if (!command_looks_risky(cmd)) return TRUE;
+        _snwprintf(msg, 1399, L"This command looks potentially unsafe. Allow it to run?\r\n\r\n%s", cmd);
+        return MessageBoxW(g_app.main, msg, L"Confirm risky command", MB_YESNO | MB_ICONWARNING) == IDYES;
+    case PERMISSION_FULL_ACCESS:
+    case PERMISSION_CUSTOM_CONFIG:
+    default:
+        return TRUE;
+    }
+}
+
+static void cmd_run_command(void) {
+    if (g_app.core_busy) return;
+    wchar_t *cmd = shell_prompt_run_command(g_app.main);
+    if (!cmd) return;
+    wchar_t full[1200];
+    _snwprintf(full, 1200, L"cmd.exe /c %s", cmd);
+    LocalFree(cmd);
+    if (!confirm_command_execution(full)) return;
+    char *utf8 = wide_to_utf8_alloc(full);
+    if (!utf8) return;
+    char escaped[2400] = {0};
+    size_t pos = 0;
+    json_escape_append(escaped, sizeof(escaped), &pos, utf8);
+    LocalFree(utf8);
+    char request[2600];
+    _snprintf(request, sizeof(request) - 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"exec.run\",\"params\":{\"command\":\"%s\",\"timeoutMs\":15000}}",
+        escaped);
+    shell_set_busy(TRUE, L"Running command...");
+    core_request_async(g_app.main, CORE_RESULT_RUN_COMMAND, make_request_copy(request));
+}
+
+static void cmd_stop(void) {
+    core_cancel_inflight();
+}
+
+static void cmd_diff_active_file(void) {
+    if (g_app.core_busy) return;
+    if (g_app.active_file_path[0] == 0) {
+        MessageBoxW(g_app.main, L"Open a file first (Project > Open File...).",
+            L"Diff Active File", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    char *utf8 = wide_to_utf8_alloc(g_app.active_file_path);
+    if (!utf8) return;
+    char escaped[MAX_PATH * 2] = {0};
+    size_t pos = 0;
+    json_escape_append(escaped, sizeof(escaped), &pos, utf8);
+    LocalFree(utf8);
+    char request[MAX_PATH * 3];
+    _snprintf(request, sizeof(request) - 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"project.diffFile\",\"params\":{\"path\":\"%s\"}}", escaped);
+    shell_set_busy(TRUE, L"Diffing file...");
+    core_request_async(g_app.main, CORE_RESULT_DIFF, make_request_copy(request));
+}
+
+static void cmd_focus_output(void) {
+    if (!g_app.show_output) shell_toggle_panel(SHELL_PANEL_OUTPUT);
+    SetFocus(g_app.output_edit);
+}
+
+static void cmd_edit_action(UINT id) {
+    HWND focus = GetFocus();
+    if (!focus) return;
+    switch (id) {
+    case IDM_EDIT_UNDO: SendMessageW(focus, WM_UNDO, 0, 0); break;
+    case IDM_EDIT_CUT: SendMessageW(focus, WM_CUT, 0, 0); break;
+    case IDM_EDIT_COPY: SendMessageW(focus, WM_COPY, 0, 0); break;
+    case IDM_EDIT_PASTE: SendMessageW(focus, WM_PASTE, 0, 0); break;
+    case IDM_EDIT_SELECT_ALL: SendMessageW(focus, EM_SETSEL, 0, (LPARAM)-1); break;
+    }
+}
+
+static void cmd_switch_tab(int direction) {
+    if (g_app.thread_count == 0) return;
+    int next = (g_app.active_thread + direction + g_app.thread_count) % g_app.thread_count;
+    switch_to_thread(next);
+}
+
+static void cmd_about(void) {
+    MessageBoxW(g_app.main,
+        L"Codex XP\r\nNative Windows XP client for OpenAI Codex.\r\n\r\n"
+        L"Local development build.",
+        L"About Codex XP", MB_OK | MB_ICONINFORMATION);
+}
+
+static const wchar_t *permission_mode_label(PermissionMode mode) {
+    switch (mode) {
+    case PERMISSION_ASK: return L"Ask permission";
+    case PERMISSION_AUTO_RISKY: return L"Auto-confirm";
+    case PERMISSION_FULL_ACCESS: return L"Full access";
+    case PERMISSION_CUSTOM_CONFIG: return L"Custom (config.toml)";
+    }
+    return L"Ask permission";
+}
+
+static const wchar_t *reasoning_effort_label(ReasoningEffort effort) {
+    switch (effort) {
+    case REASONING_LOW: return L"Low";
+    case REASONING_MEDIUM: return L"Medium";
+    case REASONING_HIGH: return L"High";
+    case REASONING_XHIGH: return L"XHigh";
+    case REASONING_MAX: return L"Max";
+    case REASONING_ULTRA: return L"Ultra";
+    }
+    return L"Medium";
+}
+
+static ReasoningEffort parse_reasoning_effort_string(const char *s, ReasoningEffort fallback) {
+    static const struct { const char *name; ReasoningEffort value; } NAMES[] = {
+        {"low", REASONING_LOW}, {"medium", REASONING_MEDIUM}, {"high", REASONING_HIGH},
+        {"xhigh", REASONING_XHIGH}, {"max", REASONING_MAX}, {"ultra", REASONING_ULTRA},
+    };
+    if (!s) return fallback;
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        const char *a = s, *b = NAMES[i].name;
+        BOOL equal = TRUE;
+        while (*a && *b) {
+            char ca = *a, cb = *b;
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+            if (ca != cb) { equal = FALSE; break; }
+            a++; b++;
+        }
+        if (equal && *a == 0 && *b == 0) return NAMES[i].value;
+    }
+    return fallback;
+}
+
+/* Bundled model catalog: real, current data pulled directly from a real
+   Codex install's own `debug models` output (see PROGRESS.md's model
+   catalog research entry) -- not guessed. Real Codex itself currently ships
+   the same way (its own live per-account discovery, `model/list` /
+   `remote_models`, is disabled in the shipped client; it also just serves
+   this bundled catalog). Refresh this table by re-running that same
+   extraction against a newer Codex install if models change. The internal
+   "codex-auto-review" entry is deliberately excluded here (real Codex
+   marks it hidden/internal, not user-facing). */
+static const ReasoningEffort EFFORTS_TO_XHIGH[] = {
+    REASONING_LOW, REASONING_MEDIUM, REASONING_HIGH, REASONING_XHIGH
+};
+static const ReasoningEffort EFFORTS_TO_MAX[] = {
+    REASONING_LOW, REASONING_MEDIUM, REASONING_HIGH, REASONING_XHIGH, REASONING_MAX
+};
+static const ReasoningEffort EFFORTS_TO_ULTRA[] = {
+    REASONING_LOW, REASONING_MEDIUM, REASONING_HIGH, REASONING_XHIGH, REASONING_MAX, REASONING_ULTRA
+};
+
+typedef struct ModelCatalogEntry {
+    const wchar_t *id;
+    const wchar_t *display_name;
+    ReasoningEffort default_effort;
+    const ReasoningEffort *efforts;
+    int effort_count;
+    BOOL deprecated;
+} ModelCatalogEntry;
+
+#define EFFORTS(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
+
+static const ModelCatalogEntry MODEL_CATALOG[] = {
+    {L"gpt-5.6-sol",   L"GPT-5.6-Sol",   REASONING_LOW,    EFFORTS(EFFORTS_TO_ULTRA), FALSE},
+    {L"gpt-5.6-terra", L"GPT-5.6-Terra", REASONING_MEDIUM, EFFORTS(EFFORTS_TO_ULTRA), FALSE},
+    {L"gpt-5.6-luna",  L"GPT-5.6-Luna",  REASONING_MEDIUM, EFFORTS(EFFORTS_TO_MAX),   FALSE},
+    {L"gpt-5.5",       L"GPT-5.5",       REASONING_MEDIUM, EFFORTS(EFFORTS_TO_XHIGH), FALSE},
+    {L"gpt-5.4",       L"GPT-5.4",       REASONING_MEDIUM, EFFORTS(EFFORTS_TO_XHIGH), TRUE},
+    {L"gpt-5.4-mini",  L"GPT-5.4-Mini",  REASONING_MEDIUM, EFFORTS(EFFORTS_TO_XHIGH), TRUE},
+    {L"gpt-5.2",       L"GPT-5.2",       REASONING_MEDIUM, EFFORTS(EFFORTS_TO_XHIGH), FALSE},
+};
+#define MODEL_CATALOG_COUNT ((int)(sizeof(MODEL_CATALOG) / sizeof(MODEL_CATALOG[0])))
+
+static int find_model_index(const wchar_t *model_id) {
+    for (int i = 0; i < MODEL_CATALOG_COUNT; i++) {
+        if (wcscmp(MODEL_CATALOG[i].id, model_id) == 0) return i;
+    }
+    return -1;
+}
+
+static const char *reasoning_effort_wire(ReasoningEffort effort) {
+    switch (effort) {
+    case REASONING_LOW: return "low";
+    case REASONING_MEDIUM: return "medium";
+    case REASONING_HIGH: return "high";
+    case REASONING_XHIGH: return "xhigh";
+    case REASONING_MAX: return "max";
+    case REASONING_ULTRA: return "ultra";
+    }
+    return "medium";
+}
+
+static void send_composer(void) {
+    if (g_app.thread_count == 0) return;
+    if (g_app.core_busy) return;
+    ThreadTab *t = &g_app.threads[g_app.active_thread];
+    int length = GetWindowTextLengthW(t->composer);
+    if (length < 1) return;
+    wchar_t *text = (wchar_t *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, (length + 1) * sizeof(wchar_t));
+    if (!text) return;
+    GetWindowTextW(t->composer, text, length + 1);
+    transcript_append_message(t->transcript, L"You", text, TRUE);
+    SetWindowTextW(t->composer, L"");
+
+    if (!g_app.signed_in) {
+        transcript_append_message(t->transcript, L"Codex",
+            L"Not signed in \x2014 use the account button at the bottom of the "
+            L"sidebar to sign in before sending a real message.", FALSE);
         LocalFree(text);
+        return;
+    }
+
+    char *utf8_message = wide_to_utf8_alloc(text);
+    LocalFree(text);
+    if (!utf8_message) return;
+
+    size_t escaped_cap = strlen(utf8_message) * 2 + 64;
+    char *escaped = (char *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, escaped_cap);
+    if (!escaped) {
+        LocalFree(utf8_message);
+        return;
+    }
+    size_t pos = 0;
+    json_escape_append(escaped, escaped_cap, &pos, utf8_message);
+    LocalFree(utf8_message);
+
+    int model_index = find_model_index(g_app.model_name);
+    const wchar_t *model_wide = model_index >= 0 ? MODEL_CATALOG[model_index].id
+                                : (g_app.model_name[0] ? g_app.model_name : MODEL_CATALOG[3].id);
+    char *model_utf8 = wide_to_utf8_alloc(model_wide);
+    if (!model_utf8) {
+        LocalFree(escaped);
+        return;
+    }
+    const char *effort_wire = reasoning_effort_wire(g_app.reasoning_effort);
+
+    size_t request_cap = strlen(escaped) + strlen(model_utf8) + 256;
+    char *request = (char *)LocalAlloc(LMEM_FIXED, request_cap);
+    if (!request) {
+        LocalFree(escaped);
+        LocalFree(model_utf8);
+        return;
+    }
+    _snprintf(request, (int)request_cap - 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"codex/sendMessage\","
+        "\"params\":{\"model\":\"%s\",\"reasoningEffort\":\"%s\",\"message\":\"%s\"}}",
+        model_utf8, effort_wire, escaped);
+    request[request_cap - 1] = 0;
+    LocalFree(escaped);
+    LocalFree(model_utf8);
+
+    shell_set_busy(TRUE, L"Sending message...");
+    g_app.streaming_thread_index = g_app.active_thread;
+    transcript_begin_stream(t->transcript, L"Codex", FALSE, &g_app.send_stream_state);
+    core_request_async_stream(g_app.main, CORE_RESULT_SEND_MESSAGE, request, 180000,
+                               CORE_RESULT_SEND_MESSAGE_DELTA);
+}
+
+static void update_model_button_label(void) {
+    int index = find_model_index(g_app.model_name);
+    const wchar_t *name = index >= 0 ? MODEL_CATALOG[index].display_name
+                                      : (g_app.model_name[0] ? g_app.model_name : L"(default model)");
+    wchar_t label[300];
+    _snwprintf(label, 299, L"%s \x00b7 %s", name, reasoning_effort_label(g_app.reasoning_effort));
+    label[299] = 0;
+    SetWindowTextW(g_app.model_button, label);
+}
+
+static void select_model(int index) {
+    if (index < 0 || index >= MODEL_CATALOG_COUNT) return;
+    const ModelCatalogEntry *m = &MODEL_CATALOG[index];
+    wcsncpy(g_app.model_name, m->id, 63);
+    g_app.model_name[63] = 0;
+    BOOL supported = FALSE;
+    for (int i = 0; i < m->effort_count; i++) {
+        if (m->efforts[i] == g_app.reasoning_effort) { supported = TRUE; break; }
+    }
+    if (!supported) g_app.reasoning_effort = m->default_effort;
+    update_model_button_label();
+}
+
+static void cmd_show_model_menu(void) {
+    RECT r;
+    GetWindowRect(g_app.model_button, &r);
+
+    int current_index = find_model_index(g_app.model_name);
+    const ModelCatalogEntry *current = current_index >= 0 ? &MODEL_CATALOG[current_index] : NULL;
+
+    HMENU model_menu = CreatePopupMenu();
+    for (int i = 0; i < MODEL_CATALOG_COUNT; i++) {
+        wchar_t label[100];
+        if (MODEL_CATALOG[i].deprecated) {
+            _snwprintf(label, 99, L"%s (deprecated)", MODEL_CATALOG[i].display_name);
+        } else {
+            _snwprintf(label, 99, L"%s", MODEL_CATALOG[i].display_name);
+        }
+        label[99] = 0;
+        UINT flags = MF_STRING | (i == current_index ? MF_CHECKED : 0);
+        AppendMenuW(model_menu, flags, IDM_MODEL_CATALOG_BASE + i, label);
+    }
+    AppendMenuW(model_menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(model_menu, MF_STRING, IDM_MODEL_OTHER, L"Other model...");
+
+    HMENU effort_menu = CreatePopupMenu();
+    if (current) {
+        for (int i = 0; i < current->effort_count; i++) {
+            ReasoningEffort e = current->efforts[i];
+            UINT flags = MF_STRING | (e == g_app.reasoning_effort ? MF_CHECKED : 0);
+            AppendMenuW(effort_menu, flags, IDM_EFFORT_BASE + e, reasoning_effort_label(e));
+        }
     } else {
-        append_core_result(L"File read", response);
+        AppendMenuW(effort_menu, MF_STRING | MF_GRAYED, 0, L"(pick a bundled model to filter this list)");
+    }
+
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)model_menu, L"Model");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)effort_menu, L"Reasoning Effort");
+
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+                              r.left, r.top, 0, g_app.main, NULL);
+    DestroyMenu(menu);
+
+    if (cmd == IDM_MODEL_OTHER) {
+        wchar_t *value = shell_prompt_text(g_app.main, L"Set Model",
+            L"Model name (not in the bundled catalog; not yet used by any live API call):",
+            g_app.model_name);
+        if (value) {
+            wcsncpy(g_app.model_name, value, 63);
+            g_app.model_name[63] = 0;
+            LocalFree(value);
+            update_model_button_label();
+        }
+    } else if (cmd >= IDM_MODEL_CATALOG_BASE && cmd < IDM_MODEL_CATALOG_BASE + MODEL_CATALOG_COUNT) {
+        select_model(cmd - IDM_MODEL_CATALOG_BASE);
+    } else if (cmd >= IDM_EFFORT_BASE && cmd <= IDM_EFFORT_BASE + REASONING_ULTRA) {
+        g_app.reasoning_effort = (ReasoningEffort)(cmd - IDM_EFFORT_BASE);
+        update_model_button_label();
+    }
+}
+
+static void cmd_show_permission_menu(void) {
+    RECT r;
+    GetWindowRect(g_app.permission_button, &r);
+    HMENU menu = CreatePopupMenu();
+    UINT f_ask = MF_STRING | (g_app.permission_mode == PERMISSION_ASK ? MF_CHECKED : 0);
+    UINT f_auto = MF_STRING | (g_app.permission_mode == PERMISSION_AUTO_RISKY ? MF_CHECKED : 0);
+    UINT f_full = MF_STRING | (g_app.permission_mode == PERMISSION_FULL_ACCESS ? MF_CHECKED : 0);
+    UINT f_custom = MF_STRING | (g_app.permission_mode == PERMISSION_CUSTOM_CONFIG ? MF_CHECKED : 0);
+    AppendMenuW(menu, f_ask, IDM_PERM_ASK, L"Ask for permission");
+    AppendMenuW(menu, f_auto, IDM_PERM_AUTO, L"Auto-confirm (ask only for risky commands)");
+    AppendMenuW(menu, f_full, IDM_PERM_FULL, L"Full access");
+    AppendMenuW(menu, f_custom, IDM_PERM_CUSTOM, L"Custom (config.toml)");
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+                              r.left, r.top, 0, g_app.main, NULL);
+    DestroyMenu(menu);
+    switch (cmd) {
+    case IDM_PERM_ASK: g_app.permission_mode = PERMISSION_ASK; break;
+    case IDM_PERM_AUTO: g_app.permission_mode = PERMISSION_AUTO_RISKY; break;
+    case IDM_PERM_FULL: g_app.permission_mode = PERMISSION_FULL_ACCESS; break;
+    case IDM_PERM_CUSTOM:
+        MessageBoxW(g_app.main,
+            L"Custom permissions from config.toml aren't implemented yet "
+            L"(there is no config.toml parser in this build). Selecting this "
+            L"mode would currently behave exactly like Full access.",
+            L"Custom permissions", MB_OK | MB_ICONINFORMATION);
+        return;
+    default:
+        return;
+    }
+    SetWindowTextW(g_app.permission_button, permission_mode_label(g_app.permission_mode));
+}
+
+static void update_account_button_label(void) {
+    if (g_app.signed_in && g_app.account_email[0]) {
+        wchar_t label[300];
+        if (g_app.account_plan[0]) {
+            _snwprintf(label, 299, L"%s \x00b7 %s", g_app.account_email, g_app.account_plan);
+        } else {
+            _snwprintf(label, 299, L"%s", g_app.account_email);
+        }
+        label[299] = 0;
+        SetWindowTextW(g_app.account_button, label);
+    } else {
+        SetWindowTextW(g_app.account_button, L"Not signed in");
+    }
+}
+
+static void cmd_check_account(void) {
+    core_request_async(g_app.main, CORE_RESULT_ACCOUNT_READ,
+        make_request_copy("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"account/read\",\"params\":{}}"));
+}
+
+/* Seeds model/reasoning-effort from the user's own real config.toml, if
+   they already have one from a real Codex install on this machine --
+   see configfile.c in the core. */
+static void cmd_check_config(void) {
+    core_request_async(g_app.main, CORE_RESULT_CONFIG_READ,
+        make_request_copy("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"config/read\",\"params\":{}}"));
+}
+
+static void cmd_start_sign_in(void) {
+    if (g_app.core_busy) return;
+    shell_set_busy(TRUE, L"Starting sign-in...");
+    core_request_async(g_app.main, CORE_RESULT_LOGIN_START,
+        make_request_copy("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"account/login/start\",\"params\":{}}"));
+}
+
+static void cmd_sign_out(void) {
+    if (g_app.core_busy) return;
+    shell_set_busy(TRUE, L"Signing out...");
+    core_request_async(g_app.main, CORE_RESULT_LOGOUT,
+        make_request_copy("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"account/logout\",\"params\":{}}"));
+}
+
+static void cmd_show_account_menu(void) {
+    RECT r;
+    GetWindowRect(g_app.account_button, &r);
+    HMENU menu = CreatePopupMenu();
+    if (g_app.signed_in) {
+        wchar_t label[300];
+        _snwprintf(label, 299, L"Signed in: %s", g_app.account_email[0] ? g_app.account_email : L"(unknown)");
+        label[299] = 0;
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, label);
+    } else {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Not signed in");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (g_app.signed_in ? MF_GRAYED : 0), IDM_ACCOUNT_SIGN_IN, L"Sign in...");
+    AppendMenuW(menu, MF_STRING, IDM_ACCOUNT_SETTINGS, L"Settings...");
+    AppendMenuW(menu, MF_STRING | (g_app.signed_in ? 0 : MF_GRAYED), IDM_ACCOUNT_SIGN_OUT, L"Sign out");
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY,
+                              r.left, r.top, 0, g_app.main, NULL);
+    DestroyMenu(menu);
+    switch (cmd) {
+    case IDM_ACCOUNT_SIGN_IN:
+        cmd_start_sign_in();
+        break;
+    case IDM_ACCOUNT_SETTINGS:
+        MessageBoxW(g_app.main,
+            L"A graphical config.toml editor isn't implemented yet.",
+            L"Settings", MB_OK | MB_ICONINFORMATION);
+        break;
+    case IDM_ACCOUNT_SIGN_OUT:
+        cmd_sign_out();
+        break;
+    }
+}
+
+static void handle_core_result(int kind, char *response) {
+    /* A background worker thread can still be mid-request (especially a
+       long-running codex/sendMessage stream, which posts one message per
+       delta) when the user closes the main window. WM_DESTROY sets this
+       before tearing down fonts/RichEdit/etc.; bail out here before
+       touching any of those rather than racing the teardown. */
+    if (g_app_shutting_down) {
+        if (response) LocalFree(response);
+        return;
+    }
+    /* A delta is a mid-stream progress notification, not the end of the
+       request -- clearing busy here would re-enable Send/Run/etc. while
+       the answer is still arriving. Only the eventual final result (every
+       other kind, including CORE_RESULT_SEND_MESSAGE itself) clears it. */
+    if (kind != CORE_RESULT_SEND_MESSAGE_DELTA) {
+        shell_set_busy(FALSE, L"Ready");
+    }
+    switch (kind) {
+    case CORE_RESULT_HANDSHAKE: {
+        BOOL ok = response != NULL && strstr(response, "\"result\"") != NULL;
+        shell_set_connected(ok);
+        if (g_app.thread_count > 0) {
+            transcript_append_result(g_app.threads[g_app.active_thread].transcript, L"Core handshake", response);
+        }
+        break;
+    }
+    case CORE_RESULT_RUN_COMMAND: {
+        wchar_t *wide = response ? utf8_to_wide_alloc(response) : NULL;
+        shell_output_append(wide ? wide : L"No response from local core.");
+        if (wide) LocalFree(wide);
+        break;
+    }
+    case CORE_RESULT_DIFF: {
+        char *diff = response ? json_get_string_alloc(response, "diff") : NULL;
+        wchar_t *wide = diff ? utf8_to_wide_alloc(diff) : NULL;
+        shell_changes_set_diff(wide ? wide : L"(no diff available; open and re-save the file once first)");
+        if (wide && wide[0] != 0 && g_app.thread_count > 0) {
+            int added = 0, removed = 0;
+            const wchar_t *p = wide;
+            while (*p) {
+                if (p[0] == L'+' && p[1] == L' ') added++;
+                else if (p[0] == L'-' && p[1] == L' ') removed++;
+                while (*p && *p != L'\n') p++;
+                if (*p == L'\n') p++;
+            }
+            const wchar_t *name = wcsrchr(g_app.active_file_path, L'\\');
+            name = name ? name + 1 : g_app.active_file_path;
+            wchar_t summary[600];
+            _snwprintf(summary, 599, L"Changed **%s** (+%d/-%d lines) \x2014 see Inspector > Changes for the full diff.",
+                       name, added, removed);
+            transcript_append_message(g_app.threads[g_app.active_thread].transcript, L"Codex", summary, FALSE);
+        }
+        if (wide) LocalFree(wide);
+        if (diff) LocalFree(diff);
+        break;
+    }
+    case CORE_RESULT_READ_FILE: {
+        char *text = response ? json_get_string_alloc(response, "text") : NULL;
+        const wchar_t *name = wcsrchr(g_pending_open_path, L'\\');
+        name = name ? name + 1 : g_pending_open_path;
+        if (g_app.thread_count > 0) {
+            HWND transcript = g_app.threads[g_app.active_thread].transcript;
+            if (text) {
+                wchar_t *wide = utf8_to_wide_alloc(text);
+                transcript_append_message(transcript, name, wide ? wide : L"Unable to decode this file as UTF-8.", FALSE);
+                if (wide) LocalFree(wide);
+            } else {
+                transcript_append_result(transcript, L"File read", response);
+            }
+        }
+        if (text) {
+            wcsncpy(g_app.active_file_path, g_pending_open_path, MAX_PATH - 1);
+            LocalFree(text);
+        }
+        break;
+    }
+    case CORE_RESULT_LOGIN_START: {
+        char *verification_url = response ? json_get_string_alloc(response, "verificationUrl") : NULL;
+        char *user_code = response ? json_get_string_alloc(response, "userCode") : NULL;
+        char *device_auth_id = response ? json_get_string_alloc(response, "deviceAuthId") : NULL;
+        int interval = response ? json_get_int_alloc(response, "interval", 5) : 5;
+        if (verification_url && user_code && device_auth_id) {
+            wchar_t *w_url = utf8_to_wide_alloc(verification_url);
+            wchar_t *w_code = utf8_to_wide_alloc(user_code);
+            wchar_t *w_device = utf8_to_wide_alloc(device_auth_id);
+            if (w_url && w_code && w_device) {
+                wcsncpy(g_app.pending_device_auth_id, w_device, 127);
+                g_app.pending_device_auth_id[127] = 0;
+                wcsncpy(g_app.pending_user_code, w_code, 63);
+                g_app.pending_user_code[63] = 0;
+                g_app.pending_login_interval = interval;
+
+                wchar_t msg[700];
+                _snwprintf(msg, 699,
+                    L"1. Open this address (on this or any other device):\r\n   %s\r\n\r\n"
+                    L"2. Enter this code:\r\n   %s\r\n\r\n"
+                    L"Click OK once you've done this \x2014 Codex XP will then wait "
+                    L"(up to ~15 minutes) for the sign-in to be confirmed. You can "
+                    L"cancel anytime with Codex > Stop.",
+                    w_url, w_code);
+                msg[699] = 0;
+                MessageBoxW(g_app.main, msg, L"Sign in to ChatGPT", MB_OK | MB_ICONINFORMATION);
+
+                char request[600];
+                _snprintf(request, sizeof(request) - 1,
+                    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"account/login/complete\","
+                    "\"params\":{\"deviceAuthId\":\"%s\",\"userCode\":\"%s\",\"interval\":%d}}",
+                    device_auth_id, user_code, interval);
+                request[sizeof(request) - 1] = 0;
+                shell_set_busy(TRUE, L"Waiting for sign-in confirmation...");
+                core_request_async_timeout(g_app.main, CORE_RESULT_LOGIN_COMPLETE,
+                                            make_request_copy(request), 17 * 60 * 1000);
+            }
+            if (w_url) LocalFree(w_url);
+            if (w_code) LocalFree(w_code);
+            if (w_device) LocalFree(w_device);
+        } else {
+            wchar_t detail[300] = L"";
+            if (response) {
+                wchar_t *w = utf8_to_wide_alloc(response);
+                if (w) {
+                    wcsncpy(detail, w, 299);
+                    detail[299] = 0;
+                    LocalFree(w);
+                }
+            }
+            wchar_t msg[500];
+            _snwprintf(msg, 499, L"Could not start sign-in. %s", detail);
+            msg[499] = 0;
+            MessageBoxW(g_app.main, msg, L"Sign in", MB_OK | MB_ICONERROR);
+        }
+        if (verification_url) LocalFree(verification_url);
+        if (user_code) LocalFree(user_code);
+        if (device_auth_id) LocalFree(device_auth_id);
+        break;
+    }
+    case CORE_RESULT_LOGIN_COMPLETE: {
+        char *status = response ? json_get_string_alloc(response, "status") : NULL;
+        if (status && strcmp(status, "success") == 0) {
+            char *email = json_get_string_alloc(response, "email");
+            char *plan = json_get_string_alloc(response, "planType");
+            g_app.signed_in = TRUE;
+            if (email) {
+                wchar_t *w = utf8_to_wide_alloc(email);
+                if (w) {
+                    wcsncpy(g_app.account_email, w, 255);
+                    g_app.account_email[255] = 0;
+                    LocalFree(w);
+                }
+            }
+            if (plan) {
+                wchar_t *w = utf8_to_wide_alloc(plan);
+                if (w) {
+                    wcsncpy(g_app.account_plan, w, 63);
+                    g_app.account_plan[63] = 0;
+                    LocalFree(w);
+                }
+            }
+            update_account_button_label();
+            wchar_t msg[350];
+            _snwprintf(msg, 349, L"Signed in as %s.", g_app.account_email);
+            msg[349] = 0;
+            MessageBoxW(g_app.main, msg, L"Signed in", MB_OK | MB_ICONINFORMATION);
+            if (email) LocalFree(email);
+            if (plan) LocalFree(plan);
+        } else if (status && strcmp(status, "expired") == 0) {
+            MessageBoxW(g_app.main, L"Sign-in expired before it was confirmed. Try again.",
+                        L"Sign in", MB_OK | MB_ICONWARNING);
+        } else {
+            wchar_t detail[300] = L"";
+            if (response) {
+                wchar_t *w = utf8_to_wide_alloc(response);
+                if (w) {
+                    wcsncpy(detail, w, 299);
+                    detail[299] = 0;
+                    LocalFree(w);
+                }
+            }
+            wchar_t msg[500];
+            _snwprintf(msg, 499, L"Sign-in failed or was cancelled. %s", detail);
+            msg[499] = 0;
+            MessageBoxW(g_app.main, msg, L"Sign in", MB_OK | MB_ICONERROR);
+        }
+        if (status) LocalFree(status);
+        break;
+    }
+    case CORE_RESULT_ACCOUNT_READ: {
+        BOOL authenticated = response && strstr(response, "\"authenticated\":true") != NULL;
+        g_app.signed_in = authenticated;
+        if (authenticated) {
+            char *email = json_get_string_alloc(response, "email");
+            char *plan = json_get_string_alloc(response, "planType");
+            if (email) {
+                wchar_t *w = utf8_to_wide_alloc(email);
+                if (w) {
+                    wcsncpy(g_app.account_email, w, 255);
+                    g_app.account_email[255] = 0;
+                    LocalFree(w);
+                }
+                LocalFree(email);
+            }
+            if (plan) {
+                wchar_t *w = utf8_to_wide_alloc(plan);
+                if (w) {
+                    wcsncpy(g_app.account_plan, w, 63);
+                    g_app.account_plan[63] = 0;
+                    LocalFree(w);
+                }
+                LocalFree(plan);
+            }
+        } else {
+            g_app.account_email[0] = 0;
+            g_app.account_plan[0] = 0;
+        }
+        update_account_button_label();
+        break;
+    }
+    case CORE_RESULT_LOGOUT: {
+        g_app.signed_in = FALSE;
+        g_app.account_email[0] = 0;
+        g_app.account_plan[0] = 0;
+        update_account_button_label();
+        break;
+    }
+    case CORE_RESULT_CONFIG_READ: {
+        char *model = response ? json_get_string_alloc(response, "model") : NULL;
+        char *effort = response ? json_get_string_alloc(response, "reasoningEffort") : NULL;
+        if (model) {
+            wchar_t *w = utf8_to_wide_alloc(model);
+            if (w) {
+                wcsncpy(g_app.model_name, w, 63);
+                g_app.model_name[63] = 0;
+                LocalFree(w);
+            }
+            LocalFree(model);
+        }
+        if (effort) {
+            g_app.reasoning_effort = parse_reasoning_effort_string(effort, g_app.reasoning_effort);
+            LocalFree(effort);
+        }
+        if (model || effort) update_model_button_label();
+        break;
+    }
+    case CORE_RESULT_SEND_MESSAGE_DELTA: {
+        if (g_app.streaming_thread_index >= 0 && g_app.streaming_thread_index < g_app.thread_count) {
+            HWND transcript = g_app.threads[g_app.streaming_thread_index].transcript;
+            wchar_t *wide = response ? utf8_to_wide_alloc(response) : NULL;
+            if (wide) {
+                transcript_append_stream_delta(transcript, wide, &g_app.send_stream_state);
+                LocalFree(wide);
+            }
+        }
+        break;
+    }
+    case CORE_RESULT_SEND_MESSAGE: {
+        if (g_app.streaming_thread_index >= 0 && g_app.streaming_thread_index < g_app.thread_count) {
+            HWND transcript = g_app.threads[g_app.streaming_thread_index].transcript;
+            char *status = response ? json_get_string_alloc(response, "status") : NULL;
+            BOOL success = status && strcmp(status, "success") == 0;
+            if (success) {
+                /* Whatever streamed live was plain text -- swap it for a
+                   properly Markdown-rendered pass of the definitive final
+                   answer now that it's fully known. */
+                char *text = json_get_string_alloc(response, "text");
+                wchar_t *wide = text ? utf8_to_wide_alloc(text) : NULL;
+                transcript_end_stream(transcript, &g_app.send_stream_state, wide ? wide : L"(empty response)");
+                if (wide) LocalFree(wide);
+                if (text) LocalFree(text);
+            } else {
+                /* No definitive final text on the error path -- leave
+                   whatever partial plain text already streamed (if any) in
+                   place rather than discarding it, and append the error
+                   below it. */
+                transcript_end_stream(transcript, &g_app.send_stream_state, NULL);
+                char *reason = response ? json_get_string_alloc(response, "reason") : NULL;
+                if (reason && strcmp(reason, "not_signed_in") == 0) {
+                    transcript_append_message(transcript, L"Codex",
+                        L"Not signed in \x2014 use the account button at the bottom of "
+                        L"the sidebar to sign in first.", FALSE);
+                } else {
+                    transcript_append_result(transcript, L"Codex (error)", response);
+                }
+                if (reason) LocalFree(reason);
+            }
+            if (status) LocalFree(status);
+            g_app.streaming_thread_index = -1;
+        }
+        break;
+    }
     }
     if (response) LocalFree(response);
 }
 
-static void new_task(void) {
-    SetWindowTextW(g_project_name, L"No file selected");
-    SetWindowTextW(g_transcript, L"");
-    append_message(L"Codex", L"# New task\n\nStart with a question, a file, or a local core action.", FALSE);
-    SetFocus(g_composer);
-}
-
-static void show_markdown_demo(void) {
-    append_message(L"Codex", L"# Markdown preview\n\n- Native RichEdit renderer\n- **Bold text** and `inline code`\n- Quoted context\n\n> No browser engine is required.\n\n```\ncmd.exe /c ver\n```", FALSE);
-}
-
-static void send_composer(void) {
-    int length = GetWindowTextLengthW(g_composer);
-    if (length < 1) return;
-    wchar_t *text = (wchar_t *)LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, (length + 1) * sizeof(wchar_t));
-    if (!text) return;
-    GetWindowTextW(g_composer, text, length + 1);
-    append_message(L"You", text, TRUE);
-    SetWindowTextW(g_composer, L"");
-    append_message(L"Codex", L"The native workspace accepted this message. Cloud chat will be connected after the device-login and TLS layer is added to the core.", FALSE);
-    LocalFree(text);
-}
-
-static HMENU build_menu(void) {
-    HMENU menu = CreateMenu();
-    HMENU file = CreatePopupMenu();
-    HMENU project = CreatePopupMenu();
-    HMENU codex = CreatePopupMenu();
-    AppendMenuW(file, MF_STRING, IDM_FILE_NEW_TASK, L"New Task");
-    AppendMenuW(file, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(file, MF_STRING, IDM_FILE_EXIT, L"Exit");
-    AppendMenuW(project, MF_STRING, IDM_PROJECT_OPEN_FILE, L"Open File...");
-    AppendMenuW(codex, MF_STRING, IDM_CODEX_HANDSHAKE, L"Core Handshake");
-    AppendMenuW(codex, MF_STRING, IDM_CODEX_RUN_VER, L"Run Windows Version Check");
-    AppendMenuW(codex, MF_STRING, IDM_CODEX_MARKDOWN_DEMO, L"Markdown Preview Demo");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"File");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)project, L"Project");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)codex, L"Codex");
-    return menu;
-}
-
-static void draw_button(const DRAWITEMSTRUCT *item) {
-    HDC dc = item->hDC;
-    RECT rect = item->rcItem;
-    BOOL primary = item->CtlID == IDC_SEND || item->CtlID == IDC_NEW_TASK;
-    BOOL hot = (item->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = primary ? RGB_ACCENT : (hot ? RGB_SURFACE_HOVER : RGB_SURFACE);
-    HBRUSH brush = CreateSolidBrush(fill);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
-    HBRUSH edge = CreateSolidBrush(primary ? RGB_ACCENT : RGB_BORDER);
-    FrameRect(dc, &rect, edge);
-    DeleteObject(edge);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, primary ? RGB(15, 35, 25) : RGB_TEXT);
-    HFONT old = (HFONT)SelectObject(dc, g_font_ui_bold);
-    wchar_t caption[128];
-    GetWindowTextW(item->hwndItem, caption, 128);
-    DrawTextW(dc, caption, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    SelectObject(dc, old);
-}
-
-static void layout_controls(HWND hwnd, int width, int height) {
-    int sidebar = width < 860 ? 190 : 232;
-    int details = width < 980 ? 0 : 238;
-    int body_left = sidebar + 24;
-    int body_right = width - details - 24;
-    int composer_height = 92;
-    int composer_top = height - composer_height - 22;
-    int transcript_top = 92;
-    int transcript_height = composer_top - transcript_top - 14;
-
-    MoveWindow(GetDlgItem(hwnd, IDC_NEW_TASK), 16, 58, sidebar - 32, 34, TRUE);
-    MoveWindow(GetDlgItem(hwnd, IDC_OPEN_FILE), 16, 102, sidebar - 32, 30, TRUE);
-    MoveWindow(GetDlgItem(hwnd, IDC_HANDSHAKE), 16, height - 100, sidebar - 32, 28, TRUE);
-    MoveWindow(GetDlgItem(hwnd, IDC_RUN_VER), 16, height - 64, sidebar - 32, 28, TRUE);
-    MoveWindow(g_transcript, body_left, transcript_top, body_right - body_left, transcript_height, TRUE);
-    MoveWindow(g_composer, body_left, composer_top, body_right - body_left - 92, composer_height, TRUE);
-    MoveWindow(GetDlgItem(hwnd, IDC_SEND), body_right - 82, composer_top + composer_height - 34, 82, 34, TRUE);
-    if (details) {
-        MoveWindow(g_project_name, width - details + 22, 120, details - 44, 24, TRUE);
-        MoveWindow(g_runtime, width - details + 22, 214, details - 44, 42, TRUE);
-    }
-    ShowWindow(g_project_name, details ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_runtime, details ? SW_SHOW : SW_HIDE);
-}
-
-static void paint_shell(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT client;
-    GetClientRect(hwnd, &client);
-    int width = client.right;
-    int height = client.bottom;
-    int sidebar = width < 860 ? 190 : 232;
-    int details = width < 980 ? 0 : 238;
-    RECT r = {0, 0, width, height};
-    FillRect(dc, &r, g_brush_canvas);
-    r.right = sidebar;
-    FillRect(dc, &r, g_brush_sidebar);
-    if (details) {
-        r.left = width - details;
-        r.right = width;
-        FillRect(dc, &r, g_brush_sidebar);
-    }
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB_BORDER);
-    HGDIOBJ old_pen = SelectObject(dc, pen);
-    MoveToEx(dc, sidebar, 0, NULL); LineTo(dc, sidebar, height);
-    if (details) { MoveToEx(dc, width - details, 0, NULL); LineTo(dc, width - details, height); }
-    MoveToEx(dc, sidebar, 52, NULL); LineTo(dc, width - details, 52);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB_TEXT);
-    HFONT old = (HFONT)SelectObject(dc, g_font_title);
-    TextOutW(dc, 16, 17, L"Codex", 5);
-    TextOutW(dc, sidebar + 24, 17, L"New task", 8);
-    if (details) TextOutW(dc, width - details + 22, 78, L"Context", 7);
-    SelectObject(dc, g_font_ui_bold);
-    SetTextColor(dc, RGB_MUTED);
-    TextOutW(dc, 16, 150, L"WORKSPACE", 9);
-    if (details) {
-        TextOutW(dc, width - details + 22, 101, L"PROJECT", 7);
-        TextOutW(dc, width - details + 22, 194, L"RUNTIME", 7);
-    }
-    SelectObject(dc, old);
-    EndPaint(hwnd, &ps);
-}
-
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CREATE:
-        g_richedit = LoadLibraryW(L"Riched20.dll");
-        g_transcript = CreateWindowExW(0, L"RichEdit20W", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-            0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_TRANSCRIPT, g_instance, NULL);
-        g_composer = CreateWindowExW(WS_EX_CLIENTEDGE, L"RichEdit20W", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL,
-            0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_COMPOSER, g_instance, NULL);
-        set_font(g_transcript, g_font_ui);
-        set_font(g_composer, g_font_ui);
-        set_rich_background(g_transcript, RGB_CANVAS);
-        set_rich_background(g_composer, RGB_SURFACE);
-        create_button(hwnd, IDC_NEW_TASK, L"+ New task");
-        create_button(hwnd, IDC_OPEN_FILE, L"Open file");
-        create_button(hwnd, IDC_HANDSHAKE, L"Core status");
-        create_button(hwnd, IDC_RUN_VER, L"Run smoke test");
-        create_button(hwnd, IDC_SEND, L"Send");
-        g_project_name = create_label(hwnd, IDC_PROJECT_NAME, L"No file selected");
-        g_runtime = create_label(hwnd, IDC_RUNTIME, L"Native Win32\r\nWindows XP compatible");
-        append_message(L"Codex", L"# New task\n\nStart with a question, a file, or a local core action.", FALSE);
+    case WM_CREATE: {
+        g_app.main = hwnd;
+        HDC dc = GetDC(hwnd);
+        int dpi = GetDeviceCaps(dc, LOGPIXELSY);
+        ReleaseDC(hwnd, dc);
+        if (dpi <= 0) dpi = 96;
+        g_app.dpi_scale = dpi / 96.0;
+        const int pt = 8;
+        g_app.font_ui = CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Tahoma");
+        g_app.font_ui_bold = CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Tahoma");
+        g_app.font_code = CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+            FIXED_PITCH | FF_MODERN, L"Courier New");
+        transcript_load_richedit();
+        shell_create_chrome(hwnd);
+        project_tree_init(g_app.tree, on_tree_open_file, on_tree_select_thread, cmd_new_task, on_thread_context_menu);
+        g_app.permission_mode = PERMISSION_ASK;
+        g_app.reasoning_effort = REASONING_MEDIUM;
+        cmd_new_task();
+        shell_set_connected(FALSE);
+        shell_set_busy(FALSE, L"Ready");
+        cmd_check_account();
+        cmd_check_config();
         return 0;
-    case WM_SIZE:
-        layout_controls(hwnd, LOWORD(lp), HIWORD(lp));
-        InvalidateRect(hwnd, NULL, TRUE);
-        return 0;
-    case WM_PAINT:
-        paint_shell(hwnd);
-        return 0;
-    case WM_CTLCOLOREDIT: {
-        HDC dc = (HDC)wp;
-        HWND control = (HWND)lp;
-        SetTextColor(dc, RGB_TEXT);
-        SetBkColor(dc, control == g_composer ? RGB_SURFACE : RGB_CANVAS);
-        return (LRESULT)(control == g_composer ? g_brush_surface : g_brush_canvas);
     }
-    case WM_CTLCOLORSTATIC:
-        SetTextColor((HDC)wp, RGB_MUTED);
-        SetBkColor((HDC)wp, RGB_SIDEBAR);
-        return (LRESULT)g_brush_sidebar;
-    case WM_DRAWITEM:
-        draw_button((DRAWITEMSTRUCT *)lp);
-        return TRUE;
+    case WM_SIZE:
+        shell_layout();
+        return 0;
+    case WM_NOTIFY: {
+        LPNMHDR nmhdr = (LPNMHDR)lp;
+        if (nmhdr->hwndFrom == g_app.tab_threads && nmhdr->code == TCN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_app.tab_threads, TCM_GETCURSEL, 0, 0);
+            switch_to_thread(sel);
+            return 0;
+        }
+        return shell_on_notify(nmhdr);
+    }
+    case WM_APP_CORE_RESULT:
+        handle_core_result((int)wp, (char *)lp);
+        return 0;
     case WM_COMMAND:
+        if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == IDC_ACCOUNT_BUTTON) {
+            cmd_show_account_menu();
+            return 0;
+        }
+        if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == IDC_PERMISSION_BUTTON) {
+            cmd_show_permission_menu();
+            return 0;
+        }
+        if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == IDC_MODEL_BUTTON) {
+            cmd_show_model_menu();
+            return 0;
+        }
+        if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) == IDC_SEND_BUTTON) {
+            send_composer();
+            return 0;
+        }
         switch (LOWORD(wp)) {
+        case IDM_FILE_NEW_TASK: cmd_new_task(); return 0;
         case IDM_FILE_EXIT: DestroyWindow(hwnd); return 0;
-        case IDM_FILE_NEW_TASK:
-        case IDC_NEW_TASK: new_task(); return 0;
-        case IDM_PROJECT_OPEN_FILE:
-        case IDC_OPEN_FILE: open_markdown_file(); return 0;
-        case IDM_CODEX_HANDSHAKE:
-        case IDC_HANDSHAKE: do_handshake(); return 0;
-        case IDM_CODEX_RUN_VER:
-        case IDC_RUN_VER: do_run_ver(); return 0;
-        case IDM_CODEX_MARKDOWN_DEMO: show_markdown_demo(); return 0;
-        case IDC_SEND: send_composer(); return 0;
+        case IDM_EDIT_UNDO:
+        case IDM_EDIT_CUT:
+        case IDM_EDIT_COPY:
+        case IDM_EDIT_PASTE:
+        case IDM_EDIT_SELECT_ALL: cmd_edit_action(LOWORD(wp)); return 0;
+        case IDM_VIEW_PROJECTS: shell_toggle_panel(SHELL_PANEL_TREE); return 0;
+        case IDM_VIEW_INSPECTOR: shell_toggle_panel(SHELL_PANEL_INSPECTOR); return 0;
+        case IDM_VIEW_OUTPUT: shell_toggle_panel(SHELL_PANEL_OUTPUT); return 0;
+        case IDM_PROJECT_OPEN_FILE: cmd_open_file_dialog(); return 0;
+        case IDM_PROJECT_OPEN_FOLDER: cmd_open_project_folder(); return 0;
+        case IDM_CODEX_HANDSHAKE: cmd_handshake(); return 0;
+        case IDM_CODEX_RUN_COMMAND: cmd_run_command(); return 0;
+        case IDM_CODEX_STOP: cmd_stop(); return 0;
+        case IDM_CODEX_DIFF: cmd_diff_active_file(); return 0;
+        case IDM_TOOLS_TERMINAL: cmd_focus_output(); return 0;
+        case IDM_WINDOW_NEXT_TAB: cmd_switch_tab(1); return 0;
+        case IDM_WINDOW_PREV_TAB: cmd_switch_tab(-1); return 0;
+        case IDM_HELP_ABOUT: cmd_about(); return 0;
         }
         break;
     case WM_DESTROY:
-        if (g_richedit) FreeLibrary(g_richedit);
+        /* A background worker thread from a long-running codex/sendMessage
+           stream (or any other in-flight core request) may still be alive
+           here. Stop it from touching UI state as teardown proceeds (see
+           handle_core_result) and terminate its child process so it
+           unblocks and exits on its own soon after. */
+        g_app_shutting_down = TRUE;
+        core_cancel_inflight();
+        if (g_app.toolbar_images) ImageList_Destroy(g_app.toolbar_images);
+        if (g_app.font_ui) DeleteObject(g_app.font_ui);
+        if (g_app.font_ui_bold) DeleteObject(g_app.font_ui_bold);
+        if (g_app.font_code) DeleteObject(g_app.font_code);
+        transcript_unload_richedit();
         PostQuitMessage(0);
         return 0;
     }
@@ -634,51 +1037,34 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command, int show) {
     (void)previous;
     (void)command;
-    g_instance = instance;
-    g_font_ui = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                            DEFAULT_PITCH | FF_DONTCARE, L"Tahoma");
-    g_font_ui_bold = CreateFontW(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                 DEFAULT_PITCH | FF_DONTCARE, L"Tahoma");
-    g_font_title = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                               DEFAULT_PITCH | FF_DONTCARE, L"Tahoma");
-    g_font_code = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                              FIXED_PITCH | FF_MODERN, L"Courier New");
-    g_brush_sidebar = CreateSolidBrush(RGB_SIDEBAR);
-    g_brush_canvas = CreateSolidBrush(RGB_CANVAS);
-    g_brush_surface = CreateSolidBrush(RGB_SURFACE);
+    g_app.instance = instance;
+    g_app.streaming_thread_index = -1;
+
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
+    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES;
     InitCommonControlsEx(&icc);
+
     WNDCLASSW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = instance;
     wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = g_brush_canvas;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"CodexXPMainWindow";
     RegisterClassW(&wc);
+
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Codex XP",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 760,
-        NULL, build_menu(), instance, NULL);
+        NULL, shell_build_menu(), instance, NULL);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0)) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
-    DeleteObject(g_font_ui);
-    DeleteObject(g_font_ui_bold);
-    DeleteObject(g_font_title);
-    DeleteObject(g_font_code);
-    DeleteObject(g_brush_sidebar);
-    DeleteObject(g_brush_canvas);
-    DeleteObject(g_brush_surface);
     return (int)message.wParam;
 }
