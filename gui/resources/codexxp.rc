@@ -1,3 +1,15 @@
 #include <windows.h>
+#include "../win32/src/resource_ids.h"
 
 1 RT_MANIFEST "app.manifest"
+
+IDD_RUN_COMMAND DIALOGEX 0, 0, 240, 80
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Run Command"
+FONT 8, "Tahoma"
+BEGIN
+    LTEXT "Command line (passed to cmd.exe):", IDC_RUN_COMMAND_LABEL, 8, 8, 224, 10
+    EDITTEXT IDC_RUN_COMMAND_EDIT, 8, 20, 224, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "OK", IDOK, 112, 58, 55, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 172, 58, 55, 14
+END

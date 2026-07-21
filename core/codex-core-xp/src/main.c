@@ -11,6 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "jsonutil.h"
+#include "winutil.h"
+#include "auth.h"
+#include "configfile.h"
+#include "turn.h"
+
 #define CORE_VERSION "0.1.0"
 #define PROTOCOL_VERSION "codex-xp-jsonrpc-0.1"
 
@@ -19,73 +25,6 @@ static void write_all(const char *s) {
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     WriteFile(out, s, (DWORD)strlen(s), &written, NULL);
     WriteFile(out, "\n", 1, &written, NULL);
-}
-
-static void json_escape_append(char *dst, size_t cap, size_t *pos, const char *src) {
-    while (*src && *pos + 7 < cap) {
-        unsigned char c = (unsigned char)*src++;
-        if (c == '\\' || c == '"') {
-            dst[(*pos)++] = '\\';
-            dst[(*pos)++] = (char)c;
-        } else if (c == '\n') {
-            dst[(*pos)++] = '\\';
-            dst[(*pos)++] = 'n';
-        } else if (c == '\r') {
-            dst[(*pos)++] = '\\';
-            dst[(*pos)++] = 'r';
-        } else if (c == '\t') {
-            dst[(*pos)++] = '\\';
-            dst[(*pos)++] = 't';
-        } else if (c < 32) {
-            int n = _snprintf(dst + *pos, cap - *pos, "\\u%04x", c);
-            if (n > 0) *pos += (size_t)n;
-        } else {
-            dst[(*pos)++] = (char)c;
-        }
-    }
-    if (*pos < cap) dst[*pos] = 0;
-}
-
-static char *json_get_string(const char *json, const char *key) {
-    char pattern[128];
-    _snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return NULL;
-    p = strchr(p + strlen(pattern), ':');
-    if (!p) return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return NULL;
-    p++;
-    char *out = (char *)malloc(strlen(p) + 1);
-    if (!out) return NULL;
-    char *w = out;
-    while (*p && *p != '"') {
-        if (*p == '\\') {
-            p++;
-            if (*p == 'n') *w++ = '\n';
-            else if (*p == 'r') *w++ = '\r';
-            else if (*p == 't') *w++ = '\t';
-            else if (*p == '\\') *w++ = '\\';
-            else if (*p == '"') *w++ = '"';
-            else *w++ = *p;
-            if (*p) p++;
-        } else {
-            *w++ = *p++;
-        }
-    }
-    *w = 0;
-    return out;
-}
-
-static int json_get_int(const char *json, const char *key, int fallback) {
-    char pattern[128];
-    _snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return fallback;
-    p = strchr(p + strlen(pattern), ':');
-    if (!p) return fallback;
-    return atoi(p + 1);
 }
 
 static void json_get_id(const char *json, char *dst, size_t cap) {
@@ -116,15 +55,6 @@ static void json_get_id(const char *json, char *dst, size_t cap) {
         while (*p && *p != ',' && *p != '}' && n + 1 < cap) dst[n++] = *p++;
     }
     dst[n] = 0;
-}
-
-static wchar_t *utf8_to_wide(const char *s) {
-    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (need <= 0) return NULL;
-    wchar_t *w = (wchar_t *)calloc((size_t)need, sizeof(wchar_t));
-    if (!w) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need);
-    return w;
 }
 
 static void respond_error(const char *id, int code, const char *message) {
@@ -598,6 +528,102 @@ static void handle_exec_run(const char *id, const char *line) {
     free(out);
 }
 
+static void handle_account_login_start(const char *id) {
+    char result[1024];
+    auth_login_start(result, sizeof(result));
+    char out[1400];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+static void handle_account_login_complete(const char *id, const char *line) {
+    char *device_auth_id = json_get_string(line, "deviceAuthId");
+    char *user_code = json_get_string(line, "userCode");
+    int interval = json_get_int(line, "interval", 5);
+    if (!device_auth_id || !user_code) {
+        respond_error(id, -32602, "missing deviceAuthId or userCode");
+        free(device_auth_id);
+        free(user_code);
+        return;
+    }
+    char result[2048];
+    auth_login_complete(device_auth_id, user_code, interval, result, sizeof(result));
+    free(device_auth_id);
+    free(user_code);
+    char out[2400];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+static void handle_account_read(const char *id) {
+    char result[512];
+    auth_read(result, sizeof(result));
+    char out[700];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+static void handle_account_logout(const char *id) {
+    char result[128];
+    auth_logout(result, sizeof(result));
+    char out[300];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+static void handle_config_read(const char *id) {
+    char result[512];
+    config_read_model_defaults(result, sizeof(result));
+    char out[700];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+/* Written to stdout the moment a real response.output_text.delta event is
+   parsed, interleaved with whatever else this process is doing, so the GUI
+   can show text appearing live instead of only after the whole answer
+   arrives. Not a JSON-RPC response (no "id") -- the GUI side recognizes it
+   by its "method" and does not treat it as the answer to the in-flight
+   request. */
+static void emit_message_delta(const char *delta_utf8) {
+    char escaped[4096];
+    size_t pos = 0;
+    json_escape_append(escaped, sizeof(escaped), &pos, delta_utf8);
+    char out[4300];
+    _snprintf(out, sizeof(out) - 1,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"codex/messageDelta\",\"params\":{\"delta\":\"%s\"}}",
+        escaped);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
+static void handle_codex_send_message(const char *id, const char *line) {
+    char *model = json_get_string(line, "model");
+    char *effort = json_get_string(line, "reasoningEffort");
+    char *message = json_get_string(line, "message");
+    if (!message) {
+        respond_error(id, -32602, "missing message");
+        free(model);
+        free(effort);
+        return;
+    }
+    char result[8192];
+    turn_send_message(model ? model : "gpt-5.5", effort ? effort : "medium", message,
+                       result, sizeof(result), emit_message_delta);
+    free(model);
+    free(effort);
+    free(message);
+    char out[8500];
+    _snprintf(out, sizeof(out) - 1, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}", id, result);
+    out[sizeof(out) - 1] = 0;
+    write_all(out);
+}
+
 static void handle_line(const char *line) {
     char id[128];
     json_get_id(line, id, sizeof(id));
@@ -616,6 +642,18 @@ static void handle_line(const char *line) {
         handle_diff_file(id, line);
     } else if (strcmp(method, "exec.run") == 0) {
         handle_exec_run(id, line);
+    } else if (strcmp(method, "account/login/start") == 0) {
+        handle_account_login_start(id);
+    } else if (strcmp(method, "account/login/complete") == 0) {
+        handle_account_login_complete(id, line);
+    } else if (strcmp(method, "account/read") == 0) {
+        handle_account_read(id);
+    } else if (strcmp(method, "account/logout") == 0) {
+        handle_account_logout(id);
+    } else if (strcmp(method, "config/read") == 0) {
+        handle_config_read(id);
+    } else if (strcmp(method, "codex/sendMessage") == 0) {
+        handle_codex_send_message(id, line);
     } else {
         respond_error(id, -32601, "method not found");
     }
